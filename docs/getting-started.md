@@ -130,7 +130,7 @@ max_poll_seconds = 120
 #     https://auth.example.com/oauth2/device/code?user_code=XXXX-XXXX
 #
 #   Manual entry: https://auth.example.com/oauth2/device/code  |  Code: XXXX-XXXX
-#   Waiting for approval (expires in 2m; auto-completes on sign-in).
+#   Waiting for approval (expires in 2m).
 # (the compact URL + code block is shown when the IdP does not provide a
 # direct-link URL). Placeholders: {url} (verification URL),
 # {url_complete} (direct-link URL with the code embedded, if the IdP provides
@@ -145,10 +145,20 @@ max_poll_seconds = 120
 # init_message = Sign in at {url} with code {code}
 # Show the device-code approval window in the prompt (default: true). With the built-in
 # default template it is named in the trailing status line ("Waiting for
-# approval (expires in 15m; auto-completes on sign-in)."); in custom
+# approval (expires in 15m)."); in custom
 # templates use the {expiry} token, which works regardless of this key. Set to false to
 # hide the approval window.
 # show_expiry = false
+# Render the built-in default template's URL(s) as clickable terminal hyperlinks
+# (OSC 8, opt-in). false (default) never renders them; auto detects support
+# from the session environment and renders links only on terminals that
+# positively identify as OSC 8-capable (e.g. iTerm2, WezTerm, kitty, GNOME
+# Terminal; over SSH only when the identifying variables are forwarded);
+# true forces links on (e.g. off is the safe choice for macOS Terminal.app,
+# which does not implement OSC 8). The URL stays fully visible as plain,
+# selectable text either way (the hyperlink's visible label is the URL
+# itself).
+# clickable_url = false
 
 [qr]
 # Optional: render the sign-in URL as a scannable QR code on TTY logins (phone-camera friendly).
@@ -203,16 +213,44 @@ AuthenticationMethods keyboard-interactive
 
 > [!IMPORTANT]
 > **Why `KbdInteractiveAuthentication`?**
-> Standard non-interactive SSH authentication methods suppress standard PAM informational text messages. `KbdInteractiveAuthentication yes` enables real-time message flushing via `pam_prompt()`, allowing `pam_oidc_device` to stream the verification URL and user code directly to the user's terminal.
+> Standard non-interactive SSH authentication methods suppress standard PAM informational text messages. `KbdInteractiveAuthentication yes` enables real-time message flushing via `pam_prompt()`, allowing `pam_oidc_device` to stream the verification URL and user code directly to your terminal.
+
+> [!NOTE]
+> **Clickable sign-in links over SSH (optional).** With
+> `[prompt] clickable_url = auto`, the module renders the sign-in URL(s) as
+> clickable terminal hyperlinks only when it can positively identify an
+> OSC 8-capable terminal from the PAM session environment (`TERM_PROGRAM`,
+> `VTE_VERSION`). Stock OpenSSH forwards neither, so to enable auto-detection
+> over SSH, configure **both** ends:
+>
+> ```sshd_config
+> # /etc/ssh/sshd_config (or drop-in) — let sshd pass the variables into PAM
+> AcceptEnv TERM_PROGRAM VTE_VERSION
+> ```
+>
+> ```ssh_config
+> # ~/.ssh/config (client) — actually send them (iTerm2 sets TERM_PROGRAM=iTerm.app)
+> SendEnv TERM_PROGRAM
+> ```
+>
+> Then restart/reload sshd. Without both, the sign-in URL is still shown —
+> just as plain, selectable text.
 
 > [!NOTE]
 > **Accessible by default.** The prompt is always plain, selectable text — the
 > URL and user code never appear only in the (opt-in, off by default) QR art —
 > and carries no color-only cues, keeping it screen-reader and low-vision
 > friendly; `[qr] style = ascii` renders the optional QR in plain ASCII for
-> minimal fonts. The interaction is entirely keyboard-driven: **Enter** begins
-> waiting for your approval, **Ctrl-C** aborts the attempt (`PAM_ABORT`, login
-> denied). The user-code lifetime is set by your identity provider — see the
+> minimal fonts. The built-in prompt can render the sign-in URL(s) as a
+> clickable hyperlink (OSC 8) via `[prompt] clickable_url` (off by default):
+> `auto` enables it only when the presenting terminal positively identifies as
+> OSC 8-capable (iTerm2, WezTerm, kitty, GNOME Terminal, ...), and `true`
+> forces it on; off stays the safe choice for terminals like macOS
+> Terminal.app, which do not implement OSC 8. That is strictly
+> *supplemental* — the URL is always displayed in full as plain text. The
+> interaction is entirely keyboard-driven: open the sign-in link in a browser,
+> then **Enter** begins waiting for your approval; **Ctrl-C** aborts the attempt
+> (`PAM_ABORT`, login denied). The user-code lifetime is set by your identity provider — see the
 > Note below, idle time at the confirmation prompt counts against it. See also
 > [Accessibility guide](accessibility.md).
 
@@ -225,16 +263,16 @@ sudo sshd -t && sudo systemctl reload sshd
 > [!NOTE]
 > **The device code clock starts before you press Enter.** The provider's `expires_in`
 > countdown begins the moment the module requests the device code — *before* you press
-> Enter at the "Press [Enter] to begin..." confirmation prompt. Token-endpoint polling
+> Enter at the confirmation prompt. Token-endpoint polling
 > does **not** start until you press Enter; the first poll then fires immediately (no
-> leading delay), so approving on your second device is picked up the moment polling
+> leading delay), so approving in your browser is picked up the moment polling
 > begins. The confirmation prompt exists to flush the sign-in prompt to your terminal —
 > OpenSSH keyboard-interactive clients buffer `PAM_TEXT_INFO` messages, which are only
 > delivered to the screen once the module prompts you for some input — the Enter
 > round-trip is that trigger (and also gives you a moment to note the URL and code).
 > The module's polling window is additionally capped at `max_poll_seconds` (`[runtime]`,
 > default 120 s, floor 10 s). Time spent sitting idle at the confirmation prompt
-> consumes the code's remaining lifetime; approve the code on your second device
+> consumes the code's remaining lifetime; approve the code in your browser
 > promptly after it is displayed.
 
 ### Protecting the Provider from Connection Bursts
@@ -418,8 +456,8 @@ Log levels can be configured in `/etc/pam_oidc_device.conf` under `[runtime]` or
 | `none` | `0` | Disables all module syslog output. |
 | `error` | `1` | Logs operational failures, invalid configurations, and network errors. |
 | `info` | `2` | **Default.** Logs high-level auth success/failure lifecycle events. |
-| `debug` | `3` | Logs internal workflow steps, regex claim matches, and deadline clocks. |
-| `verbose` | `4` | Maximum tracing. Includes full HTTP transport methods, URLs, payload sizes, and header status. |
+| `debug` | `3` | Logs internal workflow steps, regex claim matches, deadline clocks, and — when `verify_jwt_claims` is enabled — the access token's `iss`/`aud`/`exp`/`nbf` values, so operators can discover the correct `issuer`/`audience` settings. |
+| `verbose` | `4` | Maximum tracing. Includes full HTTP transport methods, URLs, payload sizes, and header status, plus the full provider claim payload: every UserInfo claim name and value (and the group claim again at the allow/deny decision), so operators can see exactly what the IdP sent. |
 
 ### Polling Timeout (`max_poll_seconds`)
 

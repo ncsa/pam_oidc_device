@@ -5,6 +5,138 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.7] - 2026-12-01
+
+### Added
+
+- **Clickable sign-in URL in the terminal (`[prompt] clickable_url`, `src/message.c`,
+  `src/config.c`):** the built-in default prompt can now render the verification
+  URL(s) as clickable terminal hyperlinks (OSC 8, xterm/ITU T.411) in terminals that
+  implement them, on top of the URL remaining fully visible as plain, selectable
+  text (the hyperlink's visible label is the URL itself, so no prompt information
+  depends on link styling). The new `clickable_url` key is tri-state: `false`
+  (default — never render links; the feature is opt-in), `auto` — resolved at
+  prompt time from the PAM session environment
+  (`present_signin_prompt()` → `terminal_supports_osc8()`): links render only when
+  the presenting terminal is positively identified as OSC 8-capable
+  (`TERM_PROGRAM` in {iTerm.app, WezTerm, kitty, Alacritty, foot, WindowsTerminal},
+  or `VTE_VERSION` >= 5800 for VTE-based terminals such as GNOME Terminal); an
+  unknown terminal gets the plain URL, and `true` — always render links. The
+  detection is deliberately one-directional (safe direction): it can only ever
+  enable the decoration — at most reproducing explicit `true` — the link target is
+  always the provider's own already-validated `https://` URL, and the
+  rendered-prompt safety check (which tolerates only well-formed OSC 8 sequences
+  carrying valid https URIs) applies regardless. The identifying variables reach
+  the module only when the surrounding SSH setup forwards them (sshd `AcceptEnv`
+  plus the client's `SendEnv`), so out of the box the prompt renders plain on
+  every terminal, including over plain SSH; `docs/getting-started.md` §4 carries
+  the recipe for enabling auto-detection over SSH, and a DEBUG log line records
+  the resolution outcome. Custom `init_message` templates are unaffected. Pinned
+  by the new `test_parse_config_file_clickable_url_modes` and
+  `test_present_signin_prompt_clickable_url_auto` tests (the latter drives the
+  real `present_signin_prompt()` through `pam_start()`/`pam_putenv()` with a
+  PAM_TEXT_INFO-capturing conversation).
+- **`group_claim_delimiter` configuration option (`[access]`, `src/config.c`,
+  `src/identity.c`):** a single printable ASCII character (default `,`) used to split a
+  **string-typed** group claim into individual group/role entries before allow/deny matching.
+  JSON array claims are unaffected (each element is one group). This fixes IdPs that emit the
+  group list as one delimited string instead of a JSON array — e.g., a semicolon-joined
+  `member_of` attribute (`"grp-a;grp-b;grp-c"`) now works with
+  `group_claim_field = member_of` + `group_claim_delimiter = ;`; without it the whole string
+  was treated as one unmatchable group name. Multi-character and non-printable values are
+  rejected at config load.
+
+### Changed
+
+- **Confirmation prompt reworded (`src/message.c`):** the Enter-flush prompt shown
+  after the sign-in URL / user code now reads "Open the sign-in link above in a
+  browser, then press [Enter]." instead of "Press [Enter] to begin..." — the
+  earlier wording implied that pressing Enter *starts* the sign-in, whereas from
+  the user's perspective the sign-in is already under way (they just opened the
+  link); the new wording orders the two user actions and deliberately carries no
+  "to begin"/"to continue" purpose clause. The flush behavior is unchanged:
+  polling still begins only after the Enter round-trip (which also flushes the
+  buffered `PAM_TEXT_INFO` prompt to OpenSSH keyboard-interactive clients), and
+  Ctrl-C still aborts the attempt (`PAM_ABORT`).
+- **Built-in default prompt: dropped the "auto-completes on sign-in" status-line
+  clause (`src/message.c`):** the trailing status line of the built-in default
+  prompt no longer carries the "auto-completes on sign-in" note — the phrasing was
+  ambiguous (browser sign-in vs. terminal sign-in) and redundant with the "Sign in
+  via browser" instruction and the "Press [Enter] to begin..." confirmation. The
+  status line now reads `Waiting for approval.` (approval window unknown, or
+  `show_expiry = false`) or `Waiting for approval (expires in 2m).` (known
+  window). `show_expiry` and the `{expiry}` template token semantics are unchanged,
+  and custom `init_message` templates are unaffected. The rendered-prompt samples in
+  `README.md`, `docs/getting-started.md`, and the shipped `config/pam_oidc_device.conf`,
+  plus the `show_expiry` field doc in `include/pam_oidc_device.h`, were updated to
+  match.
+- **Verbose logging now records provider claim values (`src/identity.c`):** when
+  `loglevel = verbose` (maximum troubleshooting level), `verify_userinfo_identity()`
+  dumps every claim returned by the UserInfo endpoint (claim name + compact JSON value),
+  and `verify_group_membership()` additionally records the `group_claim_field` claim
+  immediately before allow/deny evaluation, so operators can see exactly what the provider
+  sent when claim matching or `allow_groups`/`deny_groups` unexpectedly matches or
+  misses. Logged JSON values are serialized with slashes unescaped, so URL/URN-style
+   values are copy-paste safe. Consistent with the PII redaction policy, the dumps are never emitted at
+  `debug` or below, untrusted bytes are C-escaped by the central logger, and claim names
+  containing non-printable bytes remain withheld.
+- **Debug-and-above logging now records the inspected JWT's claims (`src/jwt.c`):** when
+  `loglevel = debug` (or `verbose`) and `verify_jwt_claims = true`, `verify_token_metadata()`
+  records the token's `iss`, `aud`, `exp`, and `nbf` claims (compact JSON representation, when
+  present) before any check runs, so an operator whose `issuer`/`audience` settings do
+  not match the provider's token can read the actual values from the log
+  (`JWT claim '<name>': <value>`) instead of the length-only mismatch line that routine
+  levels emit. These claims are tenant/client/numeric identifiers rather than PII, so the
+  value dump is allowed from `debug` upward — one level below the PII-protected UserInfo
+  claim dumps, which remain `verbose`-only.
+
+### Fixed
+
+- **JWT audience check now accepts comma-bearing literal audiences (`src/jwt.c`):**
+  `verify_token_metadata()` matched the configured `audience` only as a
+  comma-separated list, so an audience value that itself contains a comma —
+  CILogon's OA4MP identifier
+  `cilogon:oa4mp,2012:/client_id/<client-id-md5>`, where the comma is part of the
+  versioned namespace, not a delimiter — was fragmented and could never match,
+  failing every device-flow sign-in at `verify_jwt_claims = true`. The configured
+  value is now matched as a single literal audience (whitespace-trimmed, exact)
+  first, falling back to the comma-separated list semantics only when the whole
+  value does not match; ordinary multi-audience lists behave exactly as before.
+  The PII-safe `Token audience mismatch` log line was also made consistent with
+  the `debug`/`verbose` claim dump: for a string `aud` claim it now reports the
+  received value's raw length (the same unescaped text the dump prints), instead
+  of the JSON-representation length (quotes + escaped slashes), which made the
+  two disagree.
+
+### Documentation
+
+- **Device-flow wording clarified:** user-facing docs no longer state that sign-in
+  "splits across two devices" — the grant splits sign-in across two *sessions*
+  (the limited-input client's terminal and a web browser), which may run on the
+  same device or on different ones; the approving browser may be on the same host
+  or on a separate device (RFC 8628 does not require physical device separation).
+  `docs/threat-model.md` §3 now states explicitly that a same-host browser
+  satisfies the "physically or logically separated" assumption: the security
+  boundary is the authenticated browser session, not the device, and the terminal
+  never handles user credentials.
+- **`docs/security.md` removed (redundant with the threat model).** Its five
+  sections were consolidated: "Volatile Memory Scrubbing" and "Zero Disk
+  Footprint" into threat-model §2 (Process Memory Hardening & Secret Disposal,
+  which now states explicitly that device codes, tokens, and response bodies
+  are never written to disk or swap), "Terminal Injection Defense" and
+  "User Code Format" into threat-model §1 (already covered there in greater
+  detail), and "Client Authentication" into threat-model §6 as a new
+  "Client-Authentication Transport" bullet (`client_secret_post`, RFC 6749
+  §2.3.1; `client_secret_basic` not supported). The README docs table and its
+  "Security & Credential Handling" section no longer link to the page.
+- **Vendor-neutral wording in the README:** The intro's provider example
+  list no longer leads with Microsoft Entra ID (now "Keycloak, Okta,
+  Auth0, CILogon, or Microsoft Entra ID"), and the Entra-specific Use Case
+  bullet now reads "identities in your organization's identity provider".
+  Per-provider reference content (`examples/`, `docs/jwt-validation.md`
+  §3, code comments about provider behavior) is unchanged — it documents
+  vendor-specific facts, not a default example.
+
 ## [0.3.6] - 2026-11-19
 
 ### Changed

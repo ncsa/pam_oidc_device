@@ -41,11 +41,9 @@
 
 /*
  * json_object_array_get_idx() takes a `size_t` index on every json-c release in the
- * supported matrix (EL8's json-c 0.13.1 through 0.18 on EL10/Ubuntu/Debian/SUSE). All
- * callers iterate with a `size_t` index bounded by json_object_array_length(); the
- * explicit size_t cast matches the parameter type and keeps -Wconversion /
- * -Wsign-conversion quiet on every platform. (An earlier shim that narrowed the index
- * to `int` on pre-0.17 releases was wrong: json-c already used `size_t` there.)
+ * supported matrix. Callers iterate with a `size_t` index bounded by
+ * json_object_array_length(); the explicit cast matches the parameter type and
+ * keeps -Wconversion / -Wsign-conversion quiet on every platform.
  */
 #define JSON_ARRAY_IDX(i) ((size_t)(i))
 
@@ -189,18 +187,39 @@ typedef struct {
     char init_message[MAX_INIT_MSG_LEN];     /**< Custom template string for user terminal prompt. */
     int show_expiry;                         /**< Flag: 1 (default) adds the device-code approval window to the
                                               *  trailing status line of the built-in default template
-                                              *  ("Waiting for approval (expires in 15m; auto-completes on
-                                              *  sign-in)."); 0 hides it
-                                              *  ("Waiting for approval; auto-completes on sign-in."). The window
-                                              *  is the provider's
+                                              *  ("Waiting for approval (expires in 15m)."); 0 hides it
+                                              *  ("Waiting for approval."). The window is the provider's
                                               *  `expires_in` clamped by `max_poll_seconds`. Independent of this
                                               *  flag, the `{expiry}` token in any template expands to the
                                               *  compact duration ("45s", "15m", "1h 5m") or to an empty string
                                               *  when the window is unknown. */
+    int clickable_url;                       /**< Three-state OSC 8 (xterm / ITU T.411) terminal-hyperlink
+                                              *  decoration for the built-in default template: 1 always wraps
+                                              *  each verification URL in a well-formed OSC 8 sequence,
+                                              *  2 auto-resolves at prompt time from the PAM
+                                              *  session environment (`present_signin_prompt()`): links render
+                                              *  only when the presenting terminal is positively identified as
+                                              *  OSC 8-capable — `TERM_PROGRAM` in {iTerm.app, WezTerm, kitty,
+                                              *  Alacritty, foot, WindowsTerminal} or `VTE_VERSION` >= 0.58 — and
+                                              *  unknown terminals get the plain URL rendering (safe direction;
+                                              *  over SSH this stays plain unless sshd `AcceptEnv` forwards the
+                                              *  variables), and 0 (default) never does — the decoration is
+                                              *  opt-in. The URL is ALWAYS also present as plain, selectable
+                                              *  text (the hyperlink's visible label is the URL itself), so no
+                                              *  terminal or screen reader depends on the link decoration.
+                                              *  Affects only the built-in
+                                              *  default template — a custom `init_message` is rendered as
+                                              *  given. The rendered-prompt safety check tolerates only
+                                              *  structurally well-formed sequences whose URI passes
+                                              *  `is_valid_https_url()`; anything else fails the prompt
+                                              *  closed. */
     int case_sensitive;                      /**< Flag: 1 for case-sensitive username comparison, 0 otherwise. */
     loglevel_t loglevel; /**< Configured syslog verbosity level (none, error, info, debug, verbose). */
     char issuer[512];    /**< Expected token issuer claim (iss). */
-    char audience[256];  /**< Expected token audience claim (aud). */
+    char audience[256];  /**< Expected token audience claim (aud). A comma-bearing value (e.g. CILogon's
+                          *  OA4MP identifier `cilogon:oa4mp,2012:/client_id/<md5>`) is matched as one
+                          *  literal audience; otherwise the value may list several acceptable audiences
+                          *  separated by commas. */
     char jwks_url[512];  /**< Reserved: JWKS endpoint URL; parsed and validated, but not yet used for JWT signature
                             verification. */
     char introspection_endpoint[512]; /**< Reserved: RFC 7662 Token Introspection endpoint URL; parsed and validated,
@@ -234,31 +253,35 @@ typedef struct {
     int enforce_groups;         /**< Flag: 1 to require group/role authorization when no group lists are configured. */
     char group_claim_field[64]; /**< JSON field name in UserInfo containing group/role claims (e.g., "groups", "roles").
                                  */
-    int use_pkce;               /**< Three-state PKCE gate: 0 (default) off; 1 always extend the RFC 8628 device
-                                 *  flow with RFC 7636 PKCE (fresh CSPRNG `code_verifier` per attempt, its `S256`
-                                 *  `code_challenge` sent to the device authorization endpoint, the verifier
-                                 *  presented at the token endpoint); 2 ("auto") probe `discovery_endpoint` once
-                                 *  per attempt and enable PKCE only when the provider metadata advertises S256
-                                 *  PKCE support plus a device-authorization endpoint; probe failures fail safe
-                                 *  to 0. */
-    char discovery_endpoint[512]; /**< OIDC/OAuth discovery metadata URL (e.g.,
-                                   *  `https://idp/.well-known/openid-configuration`); used only when
-                                   *  `use_pkce` is 2 ("auto"). Empty otherwise. */
-    int qr_enabled;               /**< Flag: 1 to render the verification URI as a scannable terminal QR code
-                                   *  before the text prompt (default 0). Rendering failure is non-fatal. */
-    qr_style_t qr_style;          /**< Terminal glyph style: QR_STYLE_UTF8 (compact half-blocks, default) or
-                                   *  QR_STYLE_ASCII (one block character per module; maximum font support). */
-    char qr_block_char[2];        /**< Single printable ASCII character used for dark modules in the
-                                   *  QR_STYLE_ASCII style (default "#"). */
-    int qr_scale;                 /**< Integer enlargement factor for rendered QR modules, 1-3 (default 1). */
-    int qr_vertical_quiet_zone;   /**< Light (quiet-zone) module rows rendered above and below the QR symbol,
-                                   *  0-QR_QUIET_ZONE (default QR_QUIET_ZONE = the ISO/IEC 18004 minimum).
-                                   *  Lower values shrink the terminal block at the cost of scanner
-                                   *  robustness; the horizontal quiet zone always stays QR_QUIET_ZONE. */
-    qr_ec_t qr_ec_level;          /**< QR error-correction level (default QR_EC_MEDIUM). */
-    int qr_uri_complete;          /**< Flag: 1 (default) to encode `verification_uri_complete` when the provider
-                                   *  supplies it (the code is embedded, so no typing is needed on the second
-                                   *  device); 0 to prefer the plain `verification_uri` with manual code entry. */
+    char group_claim_delimiter[2]; /**< Single printable ASCII character used to split a string-typed group claim
+                                    *  value into individual group/role entries (default `','`). JSON-array claims are
+                                    *  unaffected (each element is one group). Example: an IdP that emits a single
+                                    *  semicolon-joined string (`"grp-a;grp-b"`) is configured with `';'`. */
+    int use_pkce;                  /**< Three-state PKCE gate: 0 (default) off; 1 always extend the RFC 8628 device
+                                    *  flow with RFC 7636 PKCE (fresh CSPRNG `code_verifier` per attempt, its `S256`
+                                    *  `code_challenge` sent to the device authorization endpoint, the verifier
+                                    *  presented at the token endpoint); 2 ("auto") probe `discovery_endpoint` once
+                                    *  per attempt and enable PKCE only when the provider metadata advertises S256
+                                    *  PKCE support plus a device-authorization endpoint; probe failures fail safe
+                                    *  to 0. */
+    char discovery_endpoint[512];  /**< OIDC/OAuth discovery metadata URL (e.g.,
+                                    *  `https://idp/.well-known/openid-configuration`); used only when
+                                    *  `use_pkce` is 2 ("auto"). Empty otherwise. */
+    int qr_enabled;                /**< Flag: 1 to render the verification URI as a scannable terminal QR code
+                                    *  before the text prompt (default 0). Rendering failure is non-fatal. */
+    qr_style_t qr_style;           /**< Terminal glyph style: QR_STYLE_UTF8 (compact half-blocks, default) or
+                                    *  QR_STYLE_ASCII (one block character per module; maximum font support). */
+    char qr_block_char[2];         /**< Single printable ASCII character used for dark modules in the
+                                    *  QR_STYLE_ASCII style (default "#"). */
+    int qr_scale;                  /**< Integer enlargement factor for rendered QR modules, 1-3 (default 1). */
+    int qr_vertical_quiet_zone;    /**< Light (quiet-zone) module rows rendered above and below the QR symbol,
+                                    *  0-QR_QUIET_ZONE (default QR_QUIET_ZONE = the ISO/IEC 18004 minimum).
+                                    *  Lower values shrink the terminal block at the cost of scanner
+                                    *  robustness; the horizontal quiet zone always stays QR_QUIET_ZONE. */
+    qr_ec_t qr_ec_level;           /**< QR error-correction level (default QR_EC_MEDIUM). */
+    int qr_uri_complete;           /**< Flag: 1 (default) to encode `verification_uri_complete` when the provider
+                                    *  supplies it (the code is embedded, so no typing is needed on the second
+                                    *  device); 0 to prefer the plain `verification_uri` with manual code entry. */
 } config_t;
 
 /**
@@ -597,9 +620,16 @@ int pkce_compute_s256_challenge(const char *verifier, char *out, size_t out_len)
  * host identification: in a device-code phishing attack (docs/threat-model.md §8) the prompt
  * reaches the party that *ran ssh* (the attacker), while the approving user only ever sees the
  * identity provider's approval page — so machine context must live in the registered OAuth
- * client name shown on that approval page, not in this prompt. The fully rendered result is
- * validated line-by-line for terminal-injection safety (newline-tolerant `is_safe_terminal_string`);
- * unsafe template/URL/code output fails the call (fail-closed).
+ * client name shown on that approval page, not in this prompt. When `clickable_url` is on —
+ * directly, or via `present_signin_prompt()` resolving the default "auto" mode from the
+ * session environment — the built-in default template additionally embeds each verification
+ * URL in a well-formed OSC 8
+ * terminal-hyperlink sequence (the link URI is the URL itself, so the URL stays plain,
+ * selectable text in every terminal). The fully rendered result is validated line-by-line for
+ * terminal-injection safety (newline-tolerant `is_safe_terminal_string`; well-formed OSC 8
+ * sequences carrying valid https:// URIs are the only other non-printable bytes permitted, and
+ * are stripped before the line check); unsafe template/URL/code output fails the call
+ * (fail-closed).
  *
  * @param[in]  cfg          Active configuration context.
  * @param[in]  url          Base verification URI string.

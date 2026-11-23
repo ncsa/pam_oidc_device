@@ -12,11 +12,11 @@
 PAM authentication stack of services such as OpenSSH — that enables
 OpenID Connect sign-in via the **OAuth 2.0 Device Authorization Grant**
 ([RFC 8628](https://www.rfc-editor.org/rfc/rfc8628)). Users approve logins in a
-browser on a second device instead of entering passwords directly into SSH;
+browser — on another device, or on the same machine — instead of entering passwords directly into SSH;
 once the provider approves the code, the module validates the provider's
 identity claims and completes the login sequence. It works with any
-[OIDC](https://openid.net/) identity provider (e.g., Microsoft Entra ID,
-Okta, Keycloak, Auth0) and — because it is a standard PAM module — extends
+[OIDC](https://openid.net/) identity provider (e.g., Keycloak, Okta,
+Auth0, CILogon, or Microsoft Entra ID) and — because it is a standard PAM module — extends
 beyond SSH to any PAM-managed service that gives the user a terminal.
 
 Designed for Linux servers, HPC systems, bastion hosts, research computing
@@ -25,7 +25,7 @@ running a local web login flow.
 
 ## The Device Authorization Grant (RFC 8628)
 
-The **OAuth 2.0 Device Authorization Grant** ([RFC 8628](https://www.rfc-editor.org/rfc/rfc8628)) is the standard authorization flow for **limited-input clients** — systems with no comfortable place to type a username and password. It splits sign-in across two devices: the limited-input client requests a short, single-use **user code** and a **verification URL**, displays both, and then polls the identity provider; on *any other* device, the user opens the URL, signs in, and approves the code. No password ever travels through the limited-input client — the only secret it handles is the short, expiring user code. The same pattern powers smart-TV and streaming apps, game consoles, and headless devices.
+The **OAuth 2.0 Device Authorization Grant** ([RFC 8628](https://www.rfc-editor.org/rfc/rfc8628)) is the standard authorization flow for **limited-input clients** — systems with no comfortable place to type a username and password. It splits sign-in across two sessions: the limited-input client requests a short, single-use **user code** and a **verification URL**, displays both, and then polls the identity provider; on *another* device — or in a browser on the same machine — the user opens the URL, signs in, and approves the code. No password ever travels through the limited-input client — the only secret it handles is the short, expiring user code. The same pattern powers smart-TV and streaming apps, game consoles, and headless devices.
 
 The full background, and how it maps onto a Linux PAM module, is in the [device-flow guide](docs/device-flow.md).
 
@@ -36,7 +36,7 @@ The full background, and how it maps onto a Linux PAM module, is in the [device-
 `pam_oidc_device` is useful when:
 
 * SSH passwords should never be typed into shared systems.
-* Local accounts need to be tied to Entra ID identities.
+* Local accounts need to be tied to identities in your organization's identity provider.
 * Password authentication has been disabled.
 * MFA enforcement should occur at the identity provider.
 * HPC, research, or bastion hosts need centralized identity management.
@@ -48,7 +48,7 @@ The full background, and how it maps onto a Linux PAM module, is in the [device-
 The device flow delivers out-of-band sign-in without any client-side software on the login host.
 
 **Figure 1 — Device-flow authentication sequence.** The SSH terminal (limited-input client) and
-the browser on a second device are both operated by the user; the PAM module talks only to the
+the browser — usually on a second device — are both operated by the user; the PAM module talks only to the
 identity provider:
 
 ```mermaid
@@ -56,7 +56,7 @@ sequenceDiagram
     autonumber
     actor U1 as User (SSH terminal)
     participant M as pam_oidc_device
-    actor U2 as User (browser, 2nd device)
+    actor U2 as User (browser session)
     participant IdP as OIDC Identity Provider
 
     U1->>M: ssh user@host (PAM auth stack)
@@ -81,14 +81,26 @@ Sign in via browser:
   https://auth.example.com/oauth2/device/code?user_code=ABCD-EFGH
 
 Manual entry: https://auth.example.com/oauth2/device/code  |  Code: ABCD-EFGH
-Waiting for approval (expires in 2m; auto-completes on sign-in).
-Press [Enter] to begin...
+Waiting for approval (expires in 2m).
+Open the sign-in link above in a browser, then press [Enter].
 ```
 
 Details the diagram does not show:
 
-* **Enter flushes the prompt.** After the sign-in prompt is shown, the module
-  waits for you to press **Enter** before polling begins. The keystroke
+* **Clickable sign-in links (opt-in).** The built-in default prompt can render
+  the verification URL(s) as clickable terminal hyperlinks (OSC 8) via
+  `[prompt] clickable_url`: `auto` only when the presenting terminal positively
+  identifies as OSC 8-capable from the session environment (iTerm2, WezTerm,
+  kitty, Alacritty, foot, Windows Terminal, and VTE-based terminals such as
+  GNOME Terminal — over SSH only when the server forwards the identifying
+  variables), `true` everywhere; the default is `false` (never). macOS
+  Terminal.app and xterm do not implement OSC 8. The URL is always also
+  displayed in full as plain, selectable text (the hyperlink's visible label
+  is the URL itself), so no terminal or screen reader depends on the link
+  decoration.
+* **Enter flushes the prompt.** Open the sign-in link in a browser, then after
+  the sign-in prompt is shown the module waits for you to press **Enter**
+  before polling begins. The keystroke
   reliably flushes the prompt to OpenSSH keyboard-interactive clients, which
   otherwise buffer informational text until a prompt triggers a round-trip.
 * **Monotonic-clock polling.** The module polls the token endpoint on a
@@ -122,7 +134,7 @@ MFA guarantee on its own. See [Use Cases](#use-cases) and the
 
 ## Key Features
 
-* **Standard RFC 8628 Flow:** Monotonic-clock (`CLOCK_MONOTONIC`) polling immune to wall-clock time adjustments, resilient backoff for transient network errors, and real-time prompt streaming over SSH `keyboard-interactive` sessions. The first token poll fires immediately once you press Enter, so approval on the second device is detected the moment polling begins — even if it happened while the confirmation prompt was still waiting.
+* **Standard RFC 8628 Flow:** Monotonic-clock (`CLOCK_MONOTONIC`) polling immune to wall-clock time adjustments, resilient backoff for transient network errors, and real-time prompt streaming over SSH `keyboard-interactive` sessions. The first token poll fires immediately once you press Enter, so approval in the browser is detected the moment polling begins — even if it happened while the confirmation prompt was still waiting.
 * **PKCE (RFC 7636):** Optional S256 code-verifier/code-challenge pairs bind the token exchange to the originating device-flow attempt; enabled via `use_pkce = true|false|auto` (`auto` probes the provider's discovery document once and fails safe to off).
 * **Flexible Claim Mapping:** Extract local system usernames from OIDC UserInfo claims (`sub`, `preferred_username`, etc.) using POSIX Extended Regular Expressions.
 * **Pre-Flight Access Controls:** Reject unauthorized local accounts *before* contacting the identity provider, limiting identity mapping risks.
@@ -244,7 +256,7 @@ Pick the guide that matches what you are about to do:
 | **Test it before relying on it** (one-command e2e sandbox, `pamtester`, trial IdP, pre-production audit) | [Testing & Pre-Production Audit Guide](docs/testing.md) |
 | **Restrict who can log in** (local users, provider groups/roles) | [Account & Group Access Control](docs/access-control.md) |
 | **Harden token acceptance** (issuer pinning, audience, `exp`/`nbf`) | [Local JWT Claim Inspection](docs/jwt-validation.md) |
-| **Understand the security model** (threat matrix, injection defense, memory scrubbing, credential handling) | [Security Policy](SECURITY.md), [Threat Model](docs/threat-model.md), [Security & Credential Handling](docs/security.md) |
+| **Understand the security model** (threat matrix, injection defense, memory scrubbing, credential handling) | [Security Policy](SECURITY.md), [Threat Model](docs/threat-model.md) |
 | **Review accessibility & compliance posture** (WCAG 2.1 AA, terminal UX) | [Accessibility](docs/accessibility.md) |
 | **Build RPM/DEB packages** | [Building RPM & DEB Packages](docs/packaging.md) |
 | **Contribute** (build/test gates, developing on non-Linux hosts) | [Contributing Guide](CONTRIBUTING.md) |
@@ -253,15 +265,16 @@ Pick the guide that matches what you are about to do:
 
 ## Security & Credential Handling
 
-The module keeps provider secret materials in volatile memory only: device codes, tokens, and
-response bodies are never written to disk or swap, and module-owned secrets (client secret,
-access/refresh tokens, decoded JSON fields) are scrubbed with `secure_memzero` before release.
-Every terminal-facing value (URLs, user codes, rendered prompts) is validated against ANSI and
+The module keeps all provider secret material in process memory only: device
+codes, tokens, and response bodies are never written to disk or to swap, and
+module-owned secrets (client secret, access/refresh tokens, decoded JSON
+fields) are scrubbed with `secure_memzero` before release. Every terminal-facing
+value (URLs, user codes, rendered prompts) is validated against ANSI and
 control-character injection before display.
 
-The full treatment — threat matrix, attack-vector breakdown, trust boundaries, user-code format
-policy, and the client-authentication method (`client_secret_post`) — is in the
-[Security & Credential Handling guide](docs/security.md) and the
+The full treatment — threat matrix, attack-vector breakdown, trust boundaries,
+memory-scrubbing discipline, user-code format policy, and the
+client-authentication method (`client_secret_post`) — is in the
 [Threat Model & Security Architecture](docs/threat-model.md).
 
 ---

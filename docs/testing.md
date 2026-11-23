@@ -85,7 +85,7 @@ Sandbox internals:
 - `tests/e2e/pam_driver.c` — deterministic PAM driver: runs
   `pam_authenticate()` against the throwaway `/etc/pam.d/e2e` stack, prints
   every `PAM_TEXT_INFO`/`PAM_ERROR_MSG` message, answers the module's
-  "Press [Enter] to begin..." prompt for you, and **exits with the PAM
+  "Enter after opening the sign-in link" confirmation prompt for you, and **exits with the PAM
   return value**.
 - `tests/e2e/pam.d-e2e` — the stack fixture: `auth requisite
   pam_oidc_device.so loglevel=debug` under the service name `e2e` (never
@@ -168,8 +168,8 @@ sudo pamtester oidc-test testuser authenticate
 
 The module then runs the full device flow in your terminal: the verification
 URL, user code (and QR code if `[qr] enabled = true`), then a short
-"Press [Enter] to begin..." pause — after which it polls until you sign in
-on a second device. Watch the module log in parallel:
+a short "Enter" confirmation pause — after which it polls until you sign in
+in a browser. Watch the module log in parallel:
 
 ```bash
 sudo journalctl -f | grep pam_oidc_device        # module syslog (LOG_AUTHPRIV)
@@ -197,7 +197,7 @@ Run each of these and confirm the *status and log line*, not just success:
 1. **Wrong local user.** Approve the code for `alice@…` but run
    `pamtester oidc-test bob authenticate`; the result is `PAM_AUTH_ERR`, and
    the log says "claim verification failed".
-2. **Provider denial.** On the second device, *deny* the code; the result is
+2. **Provider denial.** In the browser, *deny* the code; the result is
    `PAM_AUTH_ERR`, and the log says "Non-retryable OAuth authorization error".
 3. **Let the code expire.** Do not sign in; wait past `max_poll_seconds`; the
    result is `PAM_AUTH_ERR`, and the log says "timed out or denied".
@@ -216,7 +216,7 @@ Run each of these and confirm the *status and log line*, not just success:
 
 > [!NOTE]
 > `pamtester`'s built-in conversation handler cannot always answer the
-> module's "Press [Enter] to begin..." synchronization prompt. The module
+> module's "Enter" synchronization prompt. The module
 > tolerates a failed prompt and proceeds to polling (it logs a debug
 > notice), but if your `pamtester` version aborts the conversation on it,
 > drive the test with `tests/e2e/pam_driver` instead — a small PAM driver

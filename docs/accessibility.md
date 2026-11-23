@@ -28,9 +28,18 @@ Illinois public-facing content:
 * **Terminal sign-in experience:** The authentication prompt is text-first and
   screen-reader friendly. The sign-in URL and user code are *always* presented
   as plain, selectable terminal text — never image-only — and no prompt
-  information depends on color. The interaction is entirely keyboard-driven:
-  **Enter** begins waiting for your approval, and **Ctrl-C** aborts the attempt
-  at any point (the login is denied — `PAM_ABORT`). There are no time-limited
+  information depends on color. The built-in default prompt can render the
+  sign-in URL(s) as a clickable hyperlink (OSC 8), but off by default
+  (`[prompt] clickable_url = false`): `auto` enables it only when the
+  presenting terminal positively identifies as OSC 8-capable (iTerm2, WezTerm,
+  kitty, GNOME Terminal, ...), and `true` forces it on — off remains the safe
+  choice for macOS Terminal.app, which does not implement OSC 8.
+  That decoration is strictly *supplemental* — the URL is always displayed in
+  full as plain, selectable text (its visible label is the URL itself) and no
+  prompt information depends on link styling. The
+  interaction is entirely keyboard-driven: open the sign-in link in a browser,
+  then **Enter** begins waiting for your approval, and **Ctrl-C** aborts the
+  attempt at any point (the login is denied — `PAM_ABORT`). There are no time-limited
   interactions that cannot be cancelled; the user-code lifetime itself is set by
   your identity provider (`expires_in`), and idle time at the confirmation
   prompt counts against it (see [Getting Started, §4](getting-started.md#4-openssh-server-setup-etcsshsshd_config)).

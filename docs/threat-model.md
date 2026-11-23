@@ -63,7 +63,7 @@ flowchart LR
 | --- | --- |
 | **Local host** | A PAM application context (e.g., `/usr/sbin/sshd`) and the configuration file `/etc/pam_oidc_device.conf`. |
 | **Identity provider (IdP)** | The device-authorization, token, and UserInfo endpoints — plus the OIDC discovery endpoint when `use_pkce = auto`. |
-| **User & client device** | The SSH terminal prompt and an external web browser. |
+| **User & client device** | The SSH terminal prompt and a web browser (on the same host or a separate one). |
 
 *Trust relationships:* each arrow in the figure labels the protection on that
 relationship (fail-closed config-file checks; enforced TLS 1.2+ with certificate
@@ -83,7 +83,7 @@ module).
 
 ### 3. Out-of-Band User Authentication Boundary
 
-* **Assumptions**: The user terminal running the SSH session is physically or logically separated from the web browser used to complete OAuth authentication.
+* **Assumptions**: The user terminal running the login session (e.g., an SSH session) is physically or logically separated from the web browser used to complete OAuth authentication. A browser on the same host qualifies as *logically* separated: the boundary is the authenticated browser session, not physical device separation, and the terminal never handles user credentials.
 * **Scope**: Formatting user prompts, sanitizing user verification codes, display safe output streaming, and polling interval timing.
 
 ---
@@ -124,6 +124,7 @@ PAM modules run within the address space of privileged host daemons. Sensitive s
 * **Volatile Memory Scrubbing**: The module uses `secure_memzero()`, which accesses memory through a `volatile unsigned char *` pointer to prevent optimizing compilers from removing zero-fill operations (Dead Code Elimination).
 * **Recursive JSON Tree Scrubbing**: `secure_zero_json_tree()` recursively traverses parsed `json-c` object structures (strings, arrays, and sub-objects) and overwrites internal string bytes with zeroes before calling `json_object_put()`.
 * **Lifecycle Cleanup**: Client secrets, OAuth device codes, access tokens, form POST fields, HTTP response buffers, and template buffers are scrubbed immediately after use during module teardown.
+* **Zero Disk Footprint**: OAuth device codes, tokens, and response bodies are never written to disk or to swap files; provider secret material lives only in process memory for the lifetime of the authentication attempt.
 
 ### 3. File System & Configuration Permissions Hardening
 
@@ -174,7 +175,7 @@ flowchart TD
 * **Local pre-flight filtering**: `verify_user_access()` (gate 1) runs *before* any provider contact, so a locally-denied account never triggers a device-flow. Deny lists take precedence; uid-0 accounts (`root` and any alternative uid-0 name) are refused unless `allow_root = true`; and, by default (`deny_system_uids = true`), every local account whose numeric UID falls in the configurable system range `[system_uid_min, system_uid_max]` (0-999) is refused — the guard targets the UID, not the name, so service accounts holding in-range UIDs are denied even when listed in `allow_users` (a `pam_succeed_if uid >= 1000` pre-gate in the PAM stack is the complementary control).
 * **Regex claim extraction**: `verify_claim()` compiles `claim_regex` with [POSIX extended regular expressions](https://pubs.opengroup.org/onlinepubs/9699919799/basedefs/V1_chap09.html) (`REG_EXTENDED`), extracts capture group `claim_capture_group`, and compares it to the PAM user. Matching honors `case_sensitive`; the case-insensitive path uses a byte-wise `ascii_strcasecmp()` so results never vary with the ambient locale.
 * **Group authorization**: `verify_group_membership()` (gate 4) compares the `group_claim_field` value (default `groups`) — a JSON array, a single string, or a comma-separated string — against `allow_groups` / `deny_groups`; deny values take precedence.
-* **PII-safe audit logging**: The raw UserInfo payload (which holds personal data) is never written to the system log. At `DEBUG` the module records only the payload size and configured claim field; at `VERBOSE` it additionally lists claim *names* (never values), and a name is withheld if it contains non-printable bytes.
+* **PII-safe audit logging**: The raw UserInfo payload (which holds personal data) is never written to the system log at the routine levels. At `DEBUG` the module records only the payload size and configured claim field; at `VERBOSE` — the operator's maximum troubleshooting level, off by default — it additionally dumps every claim returned by the provider (name + compact JSON value, claim values C-escaped), and a claim name containing non-printable bytes is withheld from the log. The locally inspected access-token claims `iss`/`aud`/`exp`/`nbf` are tenant/client/numeric identifiers rather than PII, so they are logged by value from `DEBUG` upward (one level below the UserInfo dumps); below `DEBUG` a claim mismatch records the expected value and the received value's length only.
 
 ### 5. Local JWT Claims Inspection vs. Downstream Signature Enforcement
 
@@ -208,6 +209,7 @@ HTTP network interactions managed by `http_request()` enforce security and stabi
 * **Payload Bound Enforcement**: Network response payloads are captured via `write_callback()`, which enforces a maximum response size of 256 KiB (`MAX_HTTP_RESPONSE_SIZE`) to mitigate memory allocation attacks.
 * **Monotonic Deadline Polling**: Polling loops calculate deadline expirations using the POSIX monotonic clock (`CLOCK_MONOTONIC`) together with `clock_nanosleep()`, so wall-clock adjustments (NTP steps, manual time changes) cannot affect authentication timeouts.
 * **Transient Error Backoff**: Non-OAuth HTTP errors (e.g., HTTP 429 rate limits, HTTP 5xx server errors, network dropouts) trigger exponential backoff rather than immediate failure, ensuring resilience during temporary provider disturbances.
+* **Client-Authentication Transport**: `client_id` and the optional `client_secret` are transmitted as form-encoded request-body parameters (the [RFC 6749 §2.3.1](https://www.rfc-editor.org/rfc/rfc6749#section-2.3.1) `client_secret_post` pattern) on both the device-authorization and token requests. The `client_secret_basic` (HTTP Basic `Authorization`) method — and therefore `client_secret_jwt` / `private_key_jwt` — is not supported; the identity provider must accept body-posted client secrets (the default for most OAuth clients).
 
 ### 7. PKCE Device-Flow Binding (RFC 7636)
 
