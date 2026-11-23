@@ -11,7 +11,7 @@
  * assert on exact module outcomes.
  *
  * Why not plain pamtester?  The module emits a PAM_TEXT_INFO block followed
- * by a PAM_PROMPT_ECHO_ON "Press [Enter] to begin..." synchronization
+ * by a PAM_PROMPT_ECHO_ON "press [Enter] after opening the sign-in link" synchronization
  * prompt.  This driver's conv() function answers that prompt deterministically
  * (simulating the Enter keypress) and prints every PAM_TEXT_INFO /
  * PAM_ERROR_MSG message to the terminal, so the flow behaves exactly as it
@@ -34,7 +34,8 @@
  * PAM conversation function (classical multi-message signature used by the
  * pam_conv structure).  Informational and error messages are echoed to the
  * test terminal; every prompt is answered with a single newline so the module
- * proceeds past its "Press [Enter] to begin..." barrier instead of hanging on
+ * proceeds past its "press [Enter] after opening the sign-in link" barrier instead of
+ * hanging on
  * a headless terminal.  The response array is intentionally not freed: the
  * PAM library consumes it after this function returns (the driver process
  * exits shortly after, so it is reclaimed with the process).

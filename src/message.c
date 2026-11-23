@@ -4,10 +4,12 @@
  *
  * Owns the terminal-messaging layer of the RFC 8628 device flow: template
  * rendering ({url}/{url_complete}/{code}/{expiry} substitution plus the
- * built-in default), the optional QR-code presentation, the PAM_TEXT_INFO
- * instruction delivery, the "Press [Enter] to begin..." confirmation, and the
- * plain-text failure notices routed through the PAM conversation. Extracted
- * from src/pam_module.c so the prompt path is one reviewable unit.
+ * built-in default, which embeds the verification URL(s) as OSC 8 terminal
+ * hyperlinks when [prompt] clickable_url is on — explicitly, or via its "auto"
+ * mode, which present_signin_prompt() resolves from the PAM session
+ * environment), the optional QR-code presentation, the PAM_TEXT_INFO instruction
+ * delivery, the "press Enter after opening the link" confirmation, and the
+ * plain-text failure notices routed through the PAM conversation.
  *
  * @project     pam_oidc_device
  * @repository  https://github.com/ncsa/pam_oidc_device
@@ -22,15 +24,84 @@
 #include "../include/pam_oidc_device.h"
 #include "device_flow.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+/**
+ * @brief Strips well-formed OSC 8 terminal-hyperlink sequences from a rendered prompt.
+ *
+ * OSC 8 (xterm / ITU T.411) hyperlinks carry a URI and a visible label:
+ * ESC ] 8 ; ; <uri> BEL <label> ESC ] 8 ; ; BEL. This helper copies @p str into @p out with
+ * exactly those sequences removed, validating as it goes: every ESC byte must begin either a
+ * well-formed opener whose <uri> passes `is_valid_https_url()` (an https:// URL with no
+ * control bytes, whitespace, fragment, or userinfo), or the exact empty-URI close sequence
+ * that terminates the currently open link. Any other control byte, a malformed opener, a
+ * non-https link URI, or an unclosed or nested sequence fails closed. The visible label is
+ * NOT removed: it remains in @p out and still faces the printable-ASCII line check in
+ * `is_safe_rendered_prompt()`, so a label carrying its own escape bytes is rejected.
+ *
+ * @param[in]  str     NUL-terminated rendered prompt text.
+ * @param[out] out     Buffer receiving the NUL-terminated text with the sequences removed.
+ * @param[in]  out_len Byte capacity of out (must be at least strlen(str) + 1).
+ * @return 0 when every OSC 8 sequence was well-formed, -1 on any malformation or overflow.
+ */
+static int strip_osc8_hyperlinks(const char *str, char *out, size_t out_len) {
+    if (!str || !out || out_len == 0) {
+        return -1;
+    }
+    char uri[MAX_INIT_MSG_LEN];
+    const char *in = str;
+    size_t out_pos = 0;
+    int in_link = 0;
+    while (*in != '\0') {
+        if (*in != '\x1b') {
+            if (out_pos + 1 >= out_len) {
+                return -1;
+            }
+            out[out_pos++] = *in++;
+            continue;
+        }
+        if (in_link) {
+            /* Inside a link: only the exact empty-URI close sequence may follow; a nested
+             * opener or any other escape is malformed. */
+            if (strncmp(in, "\x1b]8;;\a", 6) != 0) {
+                return -1;
+            }
+            in += 6;
+            in_link = 0;
+            continue;
+        }
+        /* Normal text: only a well-formed hyperlink opener may follow an ESC byte. */
+        if (strncmp(in, "\x1b]8;;", 5) != 0) {
+            return -1;
+        }
+        const char *const uri_start = in + 5;
+        const char *const uri_end = memchr(uri_start, '\a', strlen(uri_start));
+        if (uri_end == NULL || (size_t)(uri_end - uri_start) >= sizeof(uri)) {
+            return -1; /* No BEL terminator, or an unreasonably long link URI. */
+        }
+        memcpy(uri, uri_start, (size_t)(uri_end - uri_start));
+        uri[uri_end - uri_start] = '\0';
+        if (!is_valid_https_url(uri)) {
+            return -1; /* Rejects an empty URI and any non-https / control-bearing URI. */
+        }
+        in = uri_end + 1;
+        in_link = 1;
+    }
+    out[out_pos] = '\0';
+    return in_link ? -1 : 0; /* An opener without its close sequence is malformed. */
+}
+
 /**
  * @brief Validates that a fully rendered multi-line terminal prompt is display-safe.
  *
  * Rendered prompts legitimately contain newline characters, which `is_safe_terminal_string()`
- * rejects outright; this helper splits the prompt on newlines and requires every line to pass
- * the printable-ASCII terminal-safety check, so C0/C1 control bytes and non-printable bytes
- * (e.g. ANSI escape sequences) cannot reach the user's terminal whether they originate from
- * the custom template, the provider URL(s), or the user code.
+ * rejects outright; this helper first strips well-formed OSC 8 terminal-hyperlink sequences
+ * (the built-in default template embeds the verification URL(s) as such links when
+ * `[prompt] clickable_url` is on — a sequence is only tolerated when it is structurally exact
+ * and carries a valid https:// URI), then splits the remainder on newlines and requires every
+ * line to pass the printable-ASCII terminal-safety check. Any other C0/C1 control byte or
+ * non-printable byte (e.g. ANSI escape sequences) therefore cannot reach the user's terminal,
+ * whether it originates from the custom template, the provider URL(s), or the user code.
  *
  * @param[in] str NUL-terminated rendered prompt text.
  * @return 1 if every line is terminal-safe, 0 otherwise (including lines longer than
@@ -40,11 +111,15 @@ static int is_safe_rendered_prompt(const char *str) {
     if (!str) {
         return 0;
     }
+    char stripped[MAX_INIT_MSG_LEN];
+    if (strip_osc8_hyperlinks(str, stripped, sizeof(stripped)) != 0) {
+        return 0;
+    }
     char line[MAX_INIT_MSG_LEN];
     size_t line_len = 0;
-    const char *line_start = str;
+    const char *line_start = stripped;
     for (size_t i = 0;; i++) {
-        unsigned char c = (unsigned char)str[i];
+        unsigned char c = (unsigned char)stripped[i];
         if (c != '\n' && c != '\0') {
             line_len++;
             continue;
@@ -60,7 +135,7 @@ static int is_safe_rendered_prompt(const char *str) {
         if (c == '\0') {
             return 1;
         }
-        line_start = str + i + 1;
+        line_start = stripped + i + 1;
         line_len = 0;
     }
 }
@@ -105,10 +180,64 @@ static int format_expiry_seconds(int expires_in, char *out, size_t out_len) {
     }
     return (w >= 0 && (size_t)w < out_len) ? 0 : -1;
 }
+
+/**
+ * @brief Best-effort OSC 8 capability detection from the PAM session environment.
+ *
+ * Resolves `clickable_url = auto` at prompt time: OSC 8 hyperlink rendering is enabled
+ * ONLY when the presenting terminal is positively identified — `TERM_PROGRAM` names a
+ * terminal known to implement OSC 8, or `VTE_VERSION` (VTE-based terminals such as GNOME
+ * Terminal) reports VTE >= 0.58, the first release with OSC 8 support. The detection is
+ * deliberately one-directional (safe direction): absent or unrecognized values mean
+ * "unknown terminal" and yield the plain URL rendering. A spoofed value in the user's own
+ * session environment can at most reproduce the explicit `clickable_url = true` behavior
+ * — it can never alter the link target (always the provider's own already-validated
+ * https:// URL), and the rendered-prompt safety check applies regardless. Over SSH these
+ * variables reach the module only when the server's sshd `AcceptEnv` forwards them (the
+ * stock default list does not), in which case `auto` behaves like off — the correct
+ * fail-plain outcome.
+ *
+ * @param[in] pamh PAM framework handle (NULL is treated as "unknown terminal").
+ * @return 1 when the session environment positively identifies an OSC 8-capable terminal,
+ *         0 otherwise.
+ */
+static int terminal_supports_osc8(pam_handle_t *pamh) {
+    const char *term_program = NULL;
+    const char *vte_version = NULL;
+
+    if (pamh == NULL) {
+        return 0;
+    }
+    term_program = pam_getenv(pamh, "TERM_PROGRAM");
+    vte_version = pam_getenv(pamh, "VTE_VERSION");
+
+    if (term_program != NULL) {
+        /* Terminals that set TERM_PROGRAM and implement OSC 8 (allow-list; anything else
+         * — including macOS Terminal.app's "Apple_Terminal" and xterm — stays plain). */
+        if (strcmp(term_program, "iTerm.app") == 0 || strcmp(term_program, "WezTerm") == 0 ||
+            strcmp(term_program, "kitty") == 0 || strcmp(term_program, "Alacritty") == 0 ||
+            strcmp(term_program, "foot") == 0 || strcmp(term_program, "WindowsTerminal") == 0) {
+            return 1;
+        }
+    }
+    if (vte_version != NULL) {
+        /* VTE exports its version as <minor><2-digit micro> (0.68.1 -> "6801"); OSC 8
+         * hyperlink support landed in VTE 0.58, i.e. value >= 5800. */
+        long vte = strtol(vte_version, NULL, 10);
+        if (vte >= 5800L) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /**
  * Renders the user prompt message for SSH / PAM interactive auth. Replaces
  * {url}/{url_complete}/{code}/{expiry} tokens and \n escapes, or emits the built-in
- * default template. Terminal-injection-safe line-by-line on completion.
+ * default template, which embeds the verification URL(s) in well-formed OSC 8
+ * terminal-hyperlink sequences when [prompt] clickable_url is on.
+ * Terminal-injection-safe line-by-line on completion (well-formed OSC 8 sequences
+ * carrying valid https:// URIs are the only non-printable bytes tolerated).
  */
 int render_prompt_message(const config_t *cfg, const char *url, const char *url_complete, const char *code,
                           int expires_in, char *out, size_t out_len) {
@@ -119,14 +248,18 @@ int render_prompt_message(const config_t *cfg, const char *url, const char *url_
     const char *tpl = cfg->init_message;
     if (tpl[0] == '\0') {
         /* Default template: leading blank line only when QR is off; status line carries
-         * the compact approval window when show_expiry is set and the window is known. */
+         * the compact approval window when show_expiry is set and the window is known.
+         * With clickable_url on, each verification URL is also wrapped in an OSC 8
+         * terminal-hyperlink sequence whose link URI is the URL itself, so supported
+         * terminals offer a click-to-open link while the URL remains plain, selectable
+         * text (the link's visible label); is_safe_rendered_prompt() rejects any
+         * malformed sequence. */
         const char *lead = cfg->qr_enabled ? "" : "\n";
-        char status_clause[64] = "; auto-completes on sign-in.";
+        char status_clause[32] = "";
         if (cfg->show_expiry) {
             char expiry_text[32];
             if (format_expiry_seconds(expires_in, expiry_text, sizeof(expiry_text)) == 0) {
-                int elen = snprintf(status_clause, sizeof(status_clause),
-                                    " (expires in %s; auto-completes on sign-in).", expiry_text);
+                int elen = snprintf(status_clause, sizeof(status_clause), " (expires in %s)", expiry_text);
                 if (elen < 0 || (size_t)elen >= sizeof(status_clause)) {
                     return -1;
                 }
@@ -134,16 +267,31 @@ int render_prompt_message(const config_t *cfg, const char *url, const char *url_
         }
         int w = 0;
         if (url_complete && strcmp(url, url_complete) != 0) {
-            w = snprintf(out, out_len,
-                         "%sSign in via browser:\n  %s\n\n"
-                         "Manual entry: %s  |  Code: %s\n"
-                         "Waiting for approval%s\n",
-                         lead, url_complete, url, code, status_clause);
+            if (cfg->clickable_url) {
+                w = snprintf(out, out_len,
+                             "%sSign in via browser:\n  \x1b]8;;%s\a%s\x1b]8;;\a\n\n"
+                             "Manual entry: \x1b]8;;%s\a%s\x1b]8;;\a  |  Code: %s\n"
+                             "Waiting for approval%s.\n",
+                             lead, url_complete, url_complete, url, url, code, status_clause);
+            } else {
+                w = snprintf(out, out_len,
+                             "%sSign in via browser:\n  %s\n\n"
+                             "Manual entry: %s  |  Code: %s\n"
+                             "Waiting for approval%s.\n",
+                             lead, url_complete, url, code, status_clause);
+            }
         } else {
-            w = snprintf(out, out_len,
-                         "%sSign in via browser:\n  URL:  %s\n  Code: %s\n\n"
-                         "Waiting for approval%s\n",
-                         lead, url, code, status_clause);
+            if (cfg->clickable_url) {
+                w = snprintf(out, out_len,
+                             "%sSign in via browser:\n  URL:  \x1b]8;;%s\a%s\x1b]8;;\a\n  Code: %s\n\n"
+                             "Waiting for approval%s.\n",
+                             lead, url, url, code, status_clause);
+            } else {
+                w = snprintf(out, out_len,
+                             "%sSign in via browser:\n  URL:  %s\n  Code: %s\n\n"
+                             "Waiting for approval%s.\n",
+                             lead, url, code, status_clause);
+            }
         }
         if (w < 0 || (size_t)w >= out_len) {
             return -1;
@@ -257,8 +405,25 @@ void notify_user_failure(pam_handle_t *pamh, const char *msg) {
 int present_signin_prompt(pam_handle_t *pamh, const config_t *cfg, loglevel_t loglevel, const device_auth_t *dev) {
     int retval = PAM_SUCCESS;
     char prompt_buf[MAX_INIT_MSG_LEN];
+    config_t rendered_cfg = *cfg;
 
-    if (render_prompt_message(cfg, dev->verification_uri, dev->verification_uri_complete, dev->user_code,
+    /* [prompt] clickable_url = auto resolves the OSC 8 decoration from the PAM session
+     * environment just before rendering (safe direction: unknown terminal -> plain
+     * URLs); explicit true/false pass through unchanged. Only the local copy is mutated. */
+    if (rendered_cfg.clickable_url == 2) {
+        rendered_cfg.clickable_url = terminal_supports_osc8(pamh);
+        if (pamh) {
+            /* Lets an operator see why (or why not) links rendered; notably, over SSH the
+             * identifying variables are only present when sshd AcceptEnv + client SendEnv
+             * forward them (docs/getting-started.md §4). */
+            pam_oauth_log(pamh, loglevel, LOGLEVEL_DEBUG, LOG_DEBUG,
+                          "clickable_url=auto resolved: OSC 8 "
+                          "decoration %s",
+                          rendered_cfg.clickable_url ? "on" : "off (presenting terminal not positively identified)");
+        }
+    }
+
+    if (render_prompt_message(&rendered_cfg, dev->verification_uri, dev->verification_uri_complete, dev->user_code,
                               dev->expires_in, prompt_buf, sizeof(prompt_buf)) != 0) {
         if (pamh) {
             pam_oauth_log(pamh, loglevel, LOGLEVEL_ERROR, LOG_ERR, "Failed to render prompt message");
@@ -289,8 +454,9 @@ int present_signin_prompt(pam_handle_t *pamh, const config_t *cfg, loglevel_t lo
     /* Deliver the instructions as an informational message (PAM_TEXT_INFO), the same
      * primitive used for the QR code. OpenSSH (keyboard-interactive) buffers PAM_TEXT_INFO
      * and flushes it only when a subsequent prompt triggers a USERINFO round-trip; the
-     * mandatory PAM_PROMPT_ECHO_ON "Press [Enter] to begin..." confirmation (Step 4c) forces
-     * that flush so the URL / user code are reliably visible before polling begins. */
+     * mandatory PAM_PROMPT_ECHO_ON "press [Enter] after opening the sign-in link"
+     * confirmation (Step 4c) forces that flush so the URL / user code are reliably
+     * visible before polling begins. */
     int prompt_res = pam_prompt(pamh, PAM_TEXT_INFO, NULL, "%s", prompt_buf);
     if (prompt_res != PAM_SUCCESS) {
         pam_oauth_log(pamh, loglevel, LOGLEVEL_ERROR, LOG_ERR, "User prompt delivery failed or was cancelled");
@@ -298,13 +464,19 @@ int present_signin_prompt(pam_handle_t *pamh, const config_t *cfg, loglevel_t lo
         goto out;
     }
 
-    /* Step 4c: Sign-in confirmation. Wait for a single Enter before polling begins. This
-     * reliably flushes the PAM_TEXT_INFO sign-in prompt (URL / QR / user code) to OpenSSH
-     * keyboard-interactive clients, which otherwise buffer it until a prompt triggers a
-     * USERINFO round-trip. The keystroke is intentionally ignored — the device-code flow is
-     * already in progress. */
+    /* Step 4c: Sign-in confirmation. Wait for a single Enter before polling begins. The
+     * prompt text orders the two user actions — open the sign-in link in a browser, then
+     * press Enter — and deliberately carries no "to begin"/"to continue" purpose clause:
+     * from the user's perspective the sign-in is already under way, so Enter is merely an
+     * acknowledgement and must not read as starting (or taking them to) anything. The
+     * round-trip
+     * also reliably flushes the PAM_TEXT_INFO sign-in prompt (URL / QR / user code) to
+     * OpenSSH keyboard-interactive clients, which otherwise buffer it until a prompt
+     * triggers a USERINFO round-trip. The keystroke is intentionally ignored — the
+     * device-code flow is already in progress. */
     if (pamh) {
-        int flush_rc = pam_prompt(pamh, PAM_PROMPT_ECHO_ON, NULL, "Press [Enter] to begin... ");
+        int flush_rc = pam_prompt(pamh, PAM_PROMPT_ECHO_ON, NULL,
+                                  "Open the sign-in link above in a browser, then press [Enter]. ");
         if (flush_rc == PAM_ABORT) {
             pam_oauth_log(pamh, loglevel, LOGLEVEL_INFO, LOG_INFO, "Authentication aborted by user");
             retval = PAM_ABORT;

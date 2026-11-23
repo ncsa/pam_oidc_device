@@ -17,11 +17,11 @@ sequence (with diagram), see [How It Works in the README](../README.md#how-it-wo
 
 The **OAuth 2.0 Device Authorization Grant** ([RFC 8628](https://www.rfc-editor.org/rfc/rfc8628)) is the standard authorization flow for **limited-input clients** — systems with no comfortable place to type a username and password, because the screen is small, the keyboard is absent, or a local browser can't be trusted with credentials.
 
-The grant splits sign-in across two devices:
+The grant splits sign-in across two sessions — the limited-input client's terminal and a web browser, which may run on the same device or on different ones:
 
 1. The limited-input client asks the identity provider for a short, single-use, time-limited **user code** plus a **verification URL**.
 2. It displays both in whatever interface it has.
-3. On *any other* device with a browser, the user opens the URL, signs in to their account, and enters the code to approve the request.
+3. On *another* device — or in a browser on the same machine — the user opens the URL, signs in to their account, and enters the code to approve the request.
 4. The original client **polls** the provider until the code is approved (or expires), and only then receives its credentials.
 
 No password ever travels through the limited-input client — the only secret it handles is the short, expiring user code.
@@ -40,7 +40,7 @@ It is the pattern behind:
 
 ## How This Maps to a Linux PAM Module
 
-A login host reached over SSH is the same kind of limited-input client: there is no browser on the host, and the terminal is exactly where you do *not* want to type a password. `pam_oidc_device` plays the RFC 8628 *device client* role inside the PAM authentication stack — the SSH session shows the verification prompt, while the actual sign-in and approval happen on a second device, in a browser, against your identity provider.
+A login host reached over SSH is the same kind of limited-input client: there is no browser on the host, and the terminal is exactly where you do *not* want to type a password. `pam_oidc_device` plays the RFC 8628 *device client* role inside the PAM authentication stack — the SSH session shows the verification prompt, while the actual sign-in and approval happen in a browser — usually on a second device — against your identity provider.
 
 Because the module is a standard PAM module, the same sign-in extends to other PAM-managed services — see [Beyond SSH: Other PAM Services](../README.md#beyond-ssh-other-pam-services).
 
