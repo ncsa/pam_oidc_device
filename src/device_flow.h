@@ -100,11 +100,8 @@ int poll_for_access_token(pam_handle_t *pamh, const config_t *cfg, loglevel_t lo
 /*
  * Terminal-prompt / user-notice family. The notice strings are compile-time macros
  * (plain, printable-ASCII string literals) so they inline at every call site in the
- * PIC shared-object build. An exported `const char *const` data symbol referenced
- * from other translation units (src/pam_module.c, src/identity.c) can make gcc emit
- * a non-PIC `R_X86_64_PC32` relocation that bfd rejects when the `.so` is linked --
- * a build failure seen across the distro package CI. Inlining the literal avoids the
- * cross-TU data symbol entirely, on every toolchain.
+ * PIC shared-object build instead of becoming cross-translation-unit data symbols,
+ * which can force non-PIC relocations that fail at .so link time on some toolchains.
  */
 #define USER_NOTICE_SERVICE                                                                                            \
     "Sign-in could not be completed: the identity provider service is unavailable.\n"                                  \

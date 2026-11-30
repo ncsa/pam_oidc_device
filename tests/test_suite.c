@@ -386,18 +386,55 @@ __attribute__((weak)) void curl_slist_free_all(struct curl_slist *head) {
  * libpam.so and do not reach this override.
  */
 static char g_captured_syslog_line[8192 * 4 + 1];
+static char g_captured_syslog_prev_line[8192 * 4 + 1];
 static int g_captured_syslog_calls;
 static int g_captured_syslog_priority;
+
+/* Ring buffer of the most recent captured lines so a test can assert on ANY line of a
+ * log sequence, not just the last (g_captured_syslog_line) or second-to-last
+ * (g_captured_syslog_prev_line). */
+#define SYSLOG_CAPTURE_RING 32
+static char g_captured_syslog_ring[SYSLOG_CAPTURE_RING][8192 * 4 + 1];
+static int g_captured_syslog_ring_count;
+static int g_captured_syslog_ring_next;
 
 __attribute__((weak)) void pam_syslog(const pam_handle_t *pamh, int priority, const char *fmt, ...) {
     (void)pamh;
     va_list args;
     va_start(args, fmt);
+    (void)memcpy(g_captured_syslog_prev_line, g_captured_syslog_line, sizeof(g_captured_syslog_prev_line));
     (void)vsnprintf(g_captured_syslog_line, sizeof(g_captured_syslog_line), fmt, args);
     va_end(args);
+    (void)memcpy(g_captured_syslog_ring[g_captured_syslog_ring_next], g_captured_syslog_line,
+                 sizeof(g_captured_syslog_line));
+    g_captured_syslog_ring_next = (g_captured_syslog_ring_next + 1) % SYSLOG_CAPTURE_RING;
+    if (g_captured_syslog_ring_count < SYSLOG_CAPTURE_RING) {
+        g_captured_syslog_ring_count++;
+    }
     g_captured_syslog_calls++;
     g_captured_syslog_priority = priority;
 }
+
+/** @brief 1 when any captured ring line contains `needle` as a substring, else 0. */
+static int captured_syslog_contains(const char *needle) {
+    for (int i = 0; i < g_captured_syslog_ring_count; i++) {
+        if (strstr(g_captured_syslog_ring[i], needle) != NULL) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/** @brief Clears the syslog line ring. */
+static void reset_captured_syslog_ring(void) {
+    g_captured_syslog_ring_count = 0;
+    g_captured_syslog_ring_next = 0;
+}
+
+/* Forward declaration: defined below (near the log-drop test) but also used by the
+ * earlier JWT claim-dump test. */
+static int test_pam_noop_conv(int num_messages, const struct pam_message **message, struct pam_response **response,
+                              void *appdata_ptr);
 
 /**
  * @brief Unit test verifying cURL URL parameter encoding functionality[cite: 7].
@@ -565,13 +602,16 @@ static void test_terminal_and_user_code_sanitizer(void **state) {
  * default-template rendering (the leading blank line present when the QR code is disabled
  * and absent when it is enabled; the compact device-code approval window named in the
  * trailing status line when `show_expiry` is set and the window is known; the parenthetical
- * absent when `show_expiry` is off or the window is unknown — and no host identification at
+ * absent when `show_expiry` is off or the window is unknown; the verification URL(s) wrapped
+ * in well-formed OSC 8 terminal-hyperlink sequences when `clickable_url` is on — and no host
+ * identification at
  * all: in a
  * device-code phishing attack the
- * prompt reaches the ssh initiator, not the approving user, docs/threat-model.md §8), and
+ * prompt reaches the ssh initiator, not the approving user, docs/threat-model.md §8), plus
  * rejection of
  * C0 control characters (ANSI escapes, tabs)
- * introduced via the template, provider URL, or user code[cite: 7].
+ * introduced via the template, provider URL, or user code, and rejection of malformed OSC 8
+ * sequences (non-https link URI, unclosed sequence, escape inside the link label)[cite: 7].
  *
  * @param[in,out] state CMocka test state context (unused)[cite: 7].
  */
@@ -608,13 +648,13 @@ static void test_prompt_rendering(void **state) {
      * (docs/threat-model.md §8)[cite: 7] */
     assert_string_equal(def_out, "\nSign in via browser:\n  https://auth.edu/dev?c=1\n\n"
                                  "Manual entry: https://auth.edu/dev  |  Code: BCD-123\n"
-                                 "Waiting for approval; auto-completes on sign-in.\n");
+                                 "Waiting for approval.\n");
     char def_plain_out[512];
     assert_int_equal(render_prompt_message(&def_cfg, "https://auth.edu/dev", NULL, "BCD-123", 0, def_plain_out,
                                            sizeof(def_plain_out)),
                      0);
     assert_string_equal(def_plain_out, "\nSign in via browser:\n  URL:  https://auth.edu/dev\n  Code: BCD-123\n\n"
-                                       "Waiting for approval; auto-completes on sign-in.\n");
+                                       "Waiting for approval.\n");
 
     /* With show_expiry on the built-in default carries the compact "(expires in ...)" clause in
      * the trailing status line; the window is the provider's expires_in clamped by
@@ -628,21 +668,21 @@ static void test_prompt_rendering(void **state) {
                      0);
     assert_string_equal(def_exp_out, "\nSign in via browser:\n  https://auth.edu/dev?c=1\n\n"
                                      "Manual entry: https://auth.edu/dev  |  Code: BCD-123\n"
-                                     "Waiting for approval (expires in 15m; auto-completes on sign-in).\n");
+                                     "Waiting for approval (expires in 15m).\n");
     /* Sub-minute windows render in seconds (plain-URL form, no manual-entry line) */
     char def_exp_sec_out[512];
     assert_int_equal(render_prompt_message(&def_exp_cfg, "https://auth.edu/dev", NULL, "BCD-123", 45, def_exp_sec_out,
                                            sizeof(def_exp_sec_out)),
                      0);
     assert_string_equal(def_exp_sec_out, "\nSign in via browser:\n  URL:  https://auth.edu/dev\n  Code: BCD-123\n\n"
-                                         "Waiting for approval (expires in 45s; auto-completes on sign-in).\n");
+                                         "Waiting for approval (expires in 45s).\n");
     /* show_expiry on but the window unknown (0): the expiry parenthetical is omitted entirely */
     char def_exp_unknown_out[512];
     assert_int_equal(render_prompt_message(&def_exp_cfg, "https://auth.edu/dev", NULL, "BCD-123", 0,
                                            def_exp_unknown_out, sizeof(def_exp_unknown_out)),
                      0);
     assert_string_equal(def_exp_unknown_out, "\nSign in via browser:\n  URL:  https://auth.edu/dev\n  Code: BCD-123\n\n"
-                                             "Waiting for approval; auto-completes on sign-in.\n");
+                                             "Waiting for approval.\n");
     /* show_expiry off with a known window: the approval window never appears in the
      * built-in default */
     char def_noexp_out[512];
@@ -651,7 +691,7 @@ static void test_prompt_rendering(void **state) {
                      0);
     assert_string_equal(def_noexp_out, "\nSign in via browser:\n  https://auth.edu/dev?c=1\n\n"
                                        "Manual entry: https://auth.edu/dev  |  Code: BCD-123\n"
-                                       "Waiting for approval; auto-completes on sign-in.\n");
+                                       "Waiting for approval.\n");
 
     /* [qr] enabled = true: the leading blank line is omitted — the QR block's bottom vertical
      * quiet zone already separates the prompt from the rendered art */
@@ -664,7 +704,63 @@ static void test_prompt_rendering(void **state) {
                      0);
     assert_string_equal(def_qr_out, "Sign in via browser:\n  https://auth.edu/dev?c=1\n\n"
                                     "Manual entry: https://auth.edu/dev  |  Code: BCD-123\n"
-                                    "Waiting for approval; auto-completes on sign-in.\n");
+                                    "Waiting for approval.\n");
+
+    /* [prompt] clickable_url = true (opt-in; off by default): the built-in default wraps each
+     * verification URL in a well-formed OSC 8 hyperlink (ESC ] 8 ; ; <url> BEL <url>
+     * ESC ] 8 ; ; BEL) — the link URI is the URL itself, so the URL stays plain,
+     * selectable text in every terminal */
+    config_t def_link_cfg;
+    memset(&def_link_cfg, 0, sizeof(def_link_cfg));
+    def_link_cfg.clickable_url = 1;
+    char def_link_out[512];
+    assert_int_equal(render_prompt_message(&def_link_cfg, "https://auth.edu/dev", "https://auth.edu/dev?c=1", "BCD-123",
+                                           0, def_link_out, sizeof(def_link_out)),
+                     0);
+    assert_string_equal(def_link_out, "\nSign in via browser:\n  \x1b]8;;https://auth.edu/dev?c=1\a"
+                                      "https://auth.edu/dev?c=1\x1b]8;;\a\n\n"
+                                      "Manual entry: \x1b]8;;https://auth.edu/dev\ahttps://auth.edu/dev\x1b]8;;\a"
+                                      "  |  Code: BCD-123\n"
+                                      "Waiting for approval.\n");
+    char def_link_plain_out[512];
+    assert_int_equal(render_prompt_message(&def_link_cfg, "https://auth.edu/dev", NULL, "BCD-123", 0,
+                                           def_link_plain_out, sizeof(def_link_plain_out)),
+                     0);
+    assert_string_equal(def_link_plain_out, "\nSign in via browser:\n  URL:  \x1b]8;;https://auth.edu/dev\a"
+                                            "https://auth.edu/dev\x1b]8;;\a\n  Code: BCD-123\n\n"
+                                            "Waiting for approval.\n");
+
+    /* OSC 8 safety: a custom template carrying a well-formed https hyperlink renders; a
+     * non-https link URI, an unclosed sequence, or an escape inside the link label all
+     * fail the rendered-prompt check */
+    char link_out[512];
+    config_t link_cfg;
+    memset(&link_cfg, 0, sizeof(link_cfg));
+    strncpy(link_cfg.init_message, "Sign in: \x1b]8;;https://auth.edu/dev\asign-in\x1b]8;;\a",
+            sizeof(link_cfg.init_message) - 1);
+    assert_int_equal(
+        render_prompt_message(&link_cfg, "https://auth.edu/dev", NULL, "BCD-123", 0, link_out, sizeof(link_out)), 0);
+    config_t link_bad_scheme_cfg;
+    memset(&link_bad_scheme_cfg, 0, sizeof(link_bad_scheme_cfg));
+    strncpy(link_bad_scheme_cfg.init_message, "Sign in: \x1b]8;;http://auth.edu/dev\asign-in\x1b]8;;\a",
+            sizeof(link_bad_scheme_cfg.init_message) - 1);
+    assert_int_equal(render_prompt_message(&link_bad_scheme_cfg, "https://auth.edu/dev", NULL, "BCD-123", 0, link_out,
+                                           sizeof(link_out)),
+                     -1);
+    config_t link_unclosed_cfg;
+    memset(&link_unclosed_cfg, 0, sizeof(link_unclosed_cfg));
+    strncpy(link_unclosed_cfg.init_message, "Sign in: \x1b]8;;https://auth.edu/dev\asign-in",
+            sizeof(link_unclosed_cfg.init_message) - 1);
+    assert_int_equal(render_prompt_message(&link_unclosed_cfg, "https://auth.edu/dev", NULL, "BCD-123", 0, link_out,
+                                           sizeof(link_out)),
+                     -1);
+    config_t link_label_esc_cfg;
+    memset(&link_label_esc_cfg, 0, sizeof(link_label_esc_cfg));
+    strncpy(link_label_esc_cfg.init_message, "Sign in: \x1b]8;;https://auth.edu/dev\asign\x1b[31m-in\x1b]8;;\a",
+            sizeof(link_label_esc_cfg.init_message) - 1);
+    assert_int_equal(render_prompt_message(&link_label_esc_cfg, "https://auth.edu/dev", NULL, "BCD-123", 0, link_out,
+                                           sizeof(link_out)),
+                     -1);
 
     /* {expiry} template token expands to the compact approval window in any template
      * (independent of show_expiry), or to an empty string when the window is unknown */
@@ -783,6 +879,77 @@ static void test_jwt_mismatch_claims(void **state) {
 }
 
 /**
+ * @brief Unit test pinning the LOGLEVEL_DEBUG-and-above JWT claim dump.
+ *
+ * At `loglevel = debug` (or `verbose`), `verify_token_metadata()` records the token's
+ * `iss`, `aud`, `exp`, and `nbf` claims (compact JSON representation) before evaluation
+ * so an operator with a misconfigured `issuer`/`audience` can see exactly what the
+ * provider's token carries. These claims are tenant/client/numeric identifiers rather
+ * than PII, so the value dump is allowed one level below the PII-protected UserInfo
+ * dumps. At `none`/`error`/`info` no claim value may reach the system log (mismatch
+ * lines carry lengths only).
+ *
+ * @param[in,out] state CMocka test state context (unused).
+ */
+static void test_jwt_claim_dump_debug_and_above(void **state) {
+    (void)state;
+    static struct pam_conv test_pam_conv = {test_pam_noop_conv, NULL};
+    pam_handle_t *pamh = NULL;
+    assert_int_equal(pam_start("pam_oidc_device_test", "probeuser", &test_pam_conv, &pamh), PAM_SUCCESS);
+    assert_non_null(pamh);
+
+    config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    strncpy(cfg.issuer, "https://sts.windows.net/tenant/", sizeof(cfg.issuer) - 1);
+    strncpy(cfg.audience, "00000003-0000-0000-c000-000000000000", sizeof(cfg.audience) - 1);
+    cfg.clock_skew_leeway = 60;
+    cfg.loglevel = LOGLEVEL_DEBUG;
+
+    /* Payload:
+     * {"iss":"https://sts.windows.net/tenant/","aud":"00000003-0000-0000-c000-000000000000","exp":2524608000,"nbf":1600000000}
+     */
+    const char *valid_jwt =
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+        "eyJpc3MiOiJodHRwczovL3N0cy53aW5kb3dzLm5ldC90ZW5hbnQvIiwiYXVkIjoiMDAwMDAwMDMtMDAwMC0wMDAwLWMwMDAtMDAwMDAwMDAw"
+        "MDAwIiwiZXhwIjoyNTI0NjA4MDAwLCJuYmYiOjE2MDAwMDAwMDB9.sig";
+
+    /* DEBUG (the dump's new floor) + passing check: all four claim lines are recorded. */
+    reset_captured_syslog_ring();
+    g_captured_syslog_calls = 0;
+    assert_int_equal(verify_token_metadata(valid_jwt, &cfg, pamh), 0);
+    assert_true(captured_syslog_contains("JWT claim 'iss': \"https://sts.windows.net/tenant/\""));
+    assert_true(captured_syslog_contains("JWT claim 'aud': \"00000003-0000-0000-c000-000000000000\""));
+    assert_true(captured_syslog_contains("JWT claim 'exp': 2524608000"));
+    assert_true(captured_syslog_contains("JWT claim 'nbf': 1600000000"));
+
+    /* VERBOSE (above the floor): the dump is still recorded. */
+    cfg.loglevel = LOGLEVEL_VERBOSE;
+    reset_captured_syslog_ring();
+    g_captured_syslog_calls = 0;
+    assert_int_equal(verify_token_metadata(valid_jwt, &cfg, pamh), 0);
+    assert_true(captured_syslog_contains("JWT claim 'iss': \"https://sts.windows.net/tenant/\""));
+    assert_true(captured_syslog_contains("JWT claim 'aud': \"00000003-0000-0000-c000-000000000000\""));
+    assert_true(captured_syslog_contains("JWT claim 'exp': 2524608000"));
+    assert_true(captured_syslog_contains("JWT claim 'nbf': 1600000000"));
+
+    /* INFO (below the floor): the check passes but no claim value reaches the system log. */
+    cfg.loglevel = LOGLEVEL_INFO;
+    reset_captured_syslog_ring();
+    g_captured_syslog_calls = 0;
+    assert_int_equal(verify_token_metadata(valid_jwt, &cfg, pamh), 0);
+    assert_false(captured_syslog_contains("JWT claim '"));
+
+    /* NONE: logging disabled — no claim value reaches the system log either. */
+    cfg.loglevel = LOGLEVEL_NONE;
+    reset_captured_syslog_ring();
+    g_captured_syslog_calls = 0;
+    assert_int_equal(verify_token_metadata(valid_jwt, &cfg, pamh), 0);
+    assert_false(captured_syslog_contains("JWT claim '"));
+
+    assert_int_equal(pam_end(pamh, PAM_SUCCESS), PAM_SUCCESS);
+}
+
+/**
  * @brief Unit test verifying the fail-closed iss/aud policy when verify_jwt_claims
  *        is enabled without a configured issuer or audience.
  *
@@ -853,6 +1020,120 @@ static void test_jwt_audience_array(void **state) {
 
     int res = verify_token_metadata(aud_array_jwt, &cfg, NULL);
     assert_int_equal(res, 0);
+}
+
+/**
+ * @brief Unit test verifying that a comma-bearing audience (CILogon OA4MP)
+ *        matches as a single literal `audience` value.
+ *
+ * OA4MP identifiers embed a literal comma (`cilogon:oa4mp,2012:/client_id/<md5>`);
+ * `verify_token_metadata()` must first treat the entire configured value as one
+ * audience — the comma-list split alone would fragment such a value and never
+ * match the token's `aud` claim.
+ *
+ * @param[in,out] state CMocka test state context (unused).
+ */
+static void test_jwt_audience_comma_bearing_value(void **state) {
+    (void)state;
+    config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    strncpy(cfg.issuer, "https://test.cilogon.org", sizeof(cfg.issuer) - 1);
+    strncpy(cfg.audience, "cilogon:oa4mp,2012:/client_id/3fe8087ee53946ba83fdf06088b1fc51", sizeof(cfg.audience) - 1);
+    cfg.clock_skew_leeway = 60;
+    cfg.loglevel = LOGLEVEL_NONE;
+
+    /* Payload:
+     * {"iss":"https://test.cilogon.org","aud":"cilogon:oa4mp,2012:/client_id/3fe8087ee53946ba83fdf06088b1fc51","exp":2524608000,"nbf":1600000000}
+     */
+    const char *oa4mp_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+                            "eyJpc3MiOiJodHRwczovL3Rlc3QuY2lsb2dvbi5vcmciLCJhdWQiOiJjaWxvZ29uOm9hNG1wLDIwMTI6L2NsaWVudF"
+                            "9pZC8zZmU4MDg3ZWU1Mzk0"
+                            "NmJhODNmZGYwNjA4OGIxZmM1MSIsImV4cCI6MjUyNDYwODAwMCwibmJmIjoxNjAwMDAwMDAwfQ.sig";
+
+    /* The whole OA4MP value is one audience: accepted. */
+    assert_int_equal(verify_token_metadata(oa4mp_jwt, &cfg, NULL), 0);
+
+    /* A different client's OA4MP identifier must still be rejected: neither the
+     * whole value nor any comma fragment of it equals the token's aud. */
+    strncpy(cfg.audience, "cilogon:oa4mp,2012:/client_id/aaaa0000bbbb1111cccc2222dddd3333", sizeof(cfg.audience) - 1);
+    assert_int_equal(verify_token_metadata(oa4mp_jwt, &cfg, NULL), -1);
+}
+
+/**
+ * @brief Unit test pinning the comma-separated `audience` list behavior.
+ *
+ * When the whole configured value does not match the token's aud (the comma
+ * case is absent), the value is still split on commas and each whitespace-
+ * trimmed fragment is accepted as a candidate, preserving the documented
+ * multi-audience configuration.
+ *
+ * @param[in,out] state CMocka test state context (unused).
+ */
+static void test_jwt_audience_comma_list(void **state) {
+    (void)state;
+    config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    strncpy(cfg.issuer, "https://test.cilogon.org", sizeof(cfg.issuer) - 1);
+    strncpy(cfg.audience, "aud-1, aud-2", sizeof(cfg.audience) - 1);
+    cfg.clock_skew_leeway = 60;
+    cfg.loglevel = LOGLEVEL_NONE;
+
+    /* Payload: {"iss":"https://test.cilogon.org","aud":"aud-2","exp":2524608000} */
+    const char *jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+                      "eyJpc3MiOiJodHRwczovL3Rlc3QuY2lsb2dvbi5vcmciLCJhdWQiOiJhdWQtMiIsImV4cCI6MjUyNDYwODAwMH0.sig";
+
+    /* aud-2 is the second comma fragment: accepted. */
+    assert_int_equal(verify_token_metadata(jwt, &cfg, NULL), 0);
+
+    /* An aud outside the list: rejected. */
+    strncpy(cfg.audience, "aud-1, aud-3", sizeof(cfg.audience) - 1);
+    assert_int_equal(verify_token_metadata(jwt, &cfg, NULL), -1);
+}
+
+/**
+ * @brief Unit test pinning the raw-value length reported on an audience mismatch.
+ *
+ * The PII-safe mismatch line carries only the received value's length. For a
+ * string aud claim that length must be the RAW value's length — the same text
+ * the DEBUG claim dump prints — so an operator can cross-check the two; the
+ * previous JSON-representation length (extra quotes and escaped slashes) made
+ * the number disagree with the displayed value.
+ *
+ * @param[in,out] state CMocka test state context (unused).
+ */
+static void test_jwt_audience_mismatch_length(void **state) {
+    (void)state;
+    static struct pam_conv test_pam_conv = {test_pam_noop_conv, NULL};
+    pam_handle_t *pamh = NULL;
+    assert_int_equal(pam_start("pam_oidc_device_test", "probeuser", &test_pam_conv, &pamh), PAM_SUCCESS);
+    assert_non_null(pamh);
+
+    config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    strncpy(cfg.issuer, "https://test.cilogon.org", sizeof(cfg.issuer) - 1);
+    strncpy(cfg.audience, "other-client-id", sizeof(cfg.audience) - 1);
+    cfg.clock_skew_leeway = 60;
+    cfg.loglevel = LOGLEVEL_ERROR;
+
+    /* Payload:
+     * {"iss":"https://test.cilogon.org","aud":"cilogon:oa4mp,2012:/client_id/3fe8087ee53946ba83fdf06088b1fc51","exp":2524608000,"nbf":1600000000}
+     */
+    const char *oa4mp_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+                            "eyJpc3MiOiJodHRwczovL3Rlc3QuY2lsb2dvbi5vcmciLCJhdWQiOiJjaWxvZ29uOm9hNG1wLDIwMTI6L2NsaWVudF"
+                            "9pZC8zZmU4MDg3ZWU1Mzk0"
+                            "NmJhODNmZGYwNjA4OGIxZmM1MSIsImV4cCI6MjUyNDYwODAwMCwibmJmIjoxNjAwMDAwMDAwfQ.sig";
+
+    reset_captured_syslog_ring();
+    g_captured_syslog_calls = 0;
+    assert_int_equal(verify_token_metadata(oa4mp_jwt, &cfg, pamh), -1);
+
+    /* The 62-character aud value: the mismatch line must report 62, not the old
+     * 66 (62 + 2 JSON quotes + 2 escaped slashes). */
+    assert_true(captured_syslog_contains("Token audience mismatch"));
+    assert_true(captured_syslog_contains("received value length: 62"));
+    assert_false(captured_syslog_contains("received value length: 66"));
+
+    assert_int_equal(pam_end(pamh, PAM_SUCCESS), PAM_SUCCESS);
 }
 
 /**
@@ -2495,6 +2776,95 @@ static void test_verify_group_membership_lists(void **state) {
 }
 
 /**
+ * @brief Unit test verifying `group_claim_delimiter` splits string-typed group claims.
+ *
+ * Exercises `verify_group_membership` for IdPs that emit a single delimited string instead of a
+ * JSON array (e.g., a semicolon-joined `member_of` attribute): delimiter splitting for allow/deny
+ * matching, whitespace trimming around entries, the default comma behavior when the claim holds no
+ * delimiter character, and JSON array claims remaining unaffected by the delimiter.
+ *
+ * @param[in,out] state CMocka test state context (unused).
+ */
+static void test_verify_group_membership_delimiter(void **state) {
+    (void)state;
+    config_t cfg;
+    struct json_object *uinfo;
+
+    /* Semicolon-delimited claim; one entry satisfies allow_groups. */
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.case_sensitive = 1;
+    cfg.loglevel = LOGLEVEL_NONE;
+    strncpy(cfg.group_claim_field, "member_of", sizeof(cfg.group_claim_field) - 1);
+    cfg.group_claim_delimiter[0] = ';';
+    strncpy(cfg.allow_groups, "urn:m:grp-b", sizeof(cfg.allow_groups) - 1);
+    uinfo = json_tokener_parse("{\"member_of\":\"urn:m:grp-a;urn:m:grp-b;urn:m:grp-c\"}");
+    assert_non_null(uinfo);
+    assert_int_equal(verify_group_membership(uinfo, &cfg, NULL), 1);
+    json_object_put(uinfo);
+
+    /* Deny takes precedence: a denied entry inside the delimited claim is refused. */
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.case_sensitive = 1;
+    cfg.loglevel = LOGLEVEL_NONE;
+    strncpy(cfg.group_claim_field, "member_of", sizeof(cfg.group_claim_field) - 1);
+    cfg.group_claim_delimiter[0] = ';';
+    strncpy(cfg.allow_groups, "urn:m:grp-b", sizeof(cfg.allow_groups) - 1);
+    strncpy(cfg.deny_groups, "urn:m:grp-a", sizeof(cfg.deny_groups) - 1);
+    uinfo = json_tokener_parse("{\"member_of\":\"urn:m:grp-a;urn:m:grp-b;urn:m:grp-c\"}");
+    assert_non_null(uinfo);
+    assert_int_equal(verify_group_membership(uinfo, &cfg, NULL), 0);
+    json_object_put(uinfo);
+
+    /* No entry in the claim satisfies the allow list -> denied. */
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.case_sensitive = 1;
+    cfg.loglevel = LOGLEVEL_NONE;
+    strncpy(cfg.group_claim_field, "member_of", sizeof(cfg.group_claim_field) - 1);
+    cfg.group_claim_delimiter[0] = ';';
+    strncpy(cfg.allow_groups, "urn:m:other", sizeof(cfg.allow_groups) - 1);
+    uinfo = json_tokener_parse("{\"member_of\":\"urn:m:grp-a;urn:m:grp-b;urn:m:grp-c\"}");
+    assert_non_null(uinfo);
+    assert_int_equal(verify_group_membership(uinfo, &cfg, NULL), 0);
+    json_object_put(uinfo);
+
+    /* Whitespace after the delimiter is trimmed: "a; b" matches the entry "b". */
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.case_sensitive = 1;
+    cfg.loglevel = LOGLEVEL_NONE;
+    strncpy(cfg.group_claim_field, "member_of", sizeof(cfg.group_claim_field) - 1);
+    cfg.group_claim_delimiter[0] = ';';
+    strncpy(cfg.allow_groups, "urn:m:grp-b", sizeof(cfg.allow_groups) - 1);
+    uinfo = json_tokener_parse("{\"member_of\":\"urn:m:grp-a; urn:m:grp-b\"}");
+    assert_non_null(uinfo);
+    assert_int_equal(verify_group_membership(uinfo, &cfg, NULL), 1);
+    json_object_put(uinfo);
+
+    /* Unset delimiter falls back to the default ',': semicolons are not split, so the whole
+     * string is one (unmatchable) group name and no allow entry matches. */
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.case_sensitive = 1;
+    cfg.loglevel = LOGLEVEL_NONE;
+    strncpy(cfg.group_claim_field, "member_of", sizeof(cfg.group_claim_field) - 1);
+    strncpy(cfg.allow_groups, "urn:m:grp-b", sizeof(cfg.allow_groups) - 1);
+    uinfo = json_tokener_parse("{\"member_of\":\"urn:m:grp-a;urn:m:grp-b;urn:m:grp-c\"}");
+    assert_non_null(uinfo);
+    assert_int_equal(verify_group_membership(uinfo, &cfg, NULL), 0);
+    json_object_put(uinfo);
+
+    /* JSON array claims ignore the delimiter: each element is already one group. */
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.case_sensitive = 1;
+    cfg.loglevel = LOGLEVEL_NONE;
+    strncpy(cfg.group_claim_field, "member_of", sizeof(cfg.group_claim_field) - 1);
+    cfg.group_claim_delimiter[0] = ';';
+    strncpy(cfg.allow_groups, "urn:m:grp-b", sizeof(cfg.allow_groups) - 1);
+    uinfo = json_tokener_parse("{\"member_of\":[\"urn:m:grp-a\",\"urn:m:grp-b\"]}");
+    assert_non_null(uinfo);
+    assert_int_equal(verify_group_membership(uinfo, &cfg, NULL), 1);
+    json_object_put(uinfo);
+}
+
+/**
  * @brief Test helper building a UserInfo object whose `groups` field holds `claim` as a JSON string.
  *
  * @param[in] claim NUL-terminated group claim string.
@@ -2611,6 +2981,135 @@ static void test_verify_group_membership_deny_only_fail_closed(void **state) {
 }
 
 /**
+ * @brief Unit test pinning the LOGLEVEL_VERBOSE-only raw group-claim logging.
+ *
+ * At `loglevel = verbose`, `verify_group_membership()` records the raw content of the
+ * `group_claim_field` claim (JSON representation) before evaluating the allow/deny
+ * lists so an operator can debug a mismatch. At DEBUG (below VERBOSE) the claim value
+ * must never reach the system log (redaction policy: claim values are VERBOSE-only).
+ *
+ * @param[in,out] state CMocka test state context (unused).
+ */
+static void test_verify_group_membership_verbose_claim_log(void **state) {
+    (void)state;
+    static struct pam_conv test_pam_conv = {test_pam_noop_conv, NULL};
+    pam_handle_t *pamh = NULL;
+    assert_int_equal(pam_start("pam_oidc_device_test", "probeuser", &test_pam_conv, &pamh), PAM_SUCCESS);
+    assert_non_null(pamh);
+
+    config_t cfg;
+    struct json_object *uinfo;
+
+    /* VERBOSE + allow-list mismatch: two lines are emitted — the VERBOSE claim-content
+     * line followed by the ERROR mismatch line. */
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.case_sensitive = 1;
+    cfg.loglevel = LOGLEVEL_VERBOSE;
+    strncpy(cfg.allow_groups, "sysadmins", sizeof(cfg.allow_groups) - 1);
+    uinfo = json_tokener_parse("{\"groups\":[\"users\",\"developers\"]}");
+    assert_non_null(uinfo);
+    g_captured_syslog_calls = 0;
+    g_captured_syslog_line[0] = '\0';
+    g_captured_syslog_prev_line[0] = '\0';
+    g_captured_syslog_priority = -1;
+    assert_int_equal(verify_group_membership(uinfo, &cfg, pamh), 0);
+    assert_int_equal(g_captured_syslog_calls, 2);
+    assert_string_equal(g_captured_syslog_prev_line, "Group claim 'groups' content: [\"users\",\"developers\"]");
+    assert_string_equal(g_captured_syslog_line,
+                        "Group authorization failed: no group/role in claim 'groups' satisfies the allow list");
+    json_object_put(uinfo);
+
+    /* VERBOSE + allow-list match: the content line is emitted and the check passes. */
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.case_sensitive = 1;
+    cfg.loglevel = LOGLEVEL_VERBOSE;
+    strncpy(cfg.allow_groups, "sysadmins/ops", sizeof(cfg.allow_groups) - 1);
+    uinfo = json_tokener_parse("{\"groups\":\"users, sysadmins/ops\"}");
+    assert_non_null(uinfo);
+    g_captured_syslog_calls = 0;
+    g_captured_syslog_line[0] = '\0';
+    g_captured_syslog_prev_line[0] = '\0';
+    g_captured_syslog_priority = -1;
+    assert_int_equal(verify_group_membership(uinfo, &cfg, pamh), 1);
+    assert_int_equal(g_captured_syslog_calls, 2);
+    assert_string_equal(g_captured_syslog_prev_line, "Group claim 'groups' content: \"users, sysadmins/ops\"");
+    assert_string_equal(g_captured_syslog_line, "Group authorization verified for claim field 'groups'");
+    json_object_put(uinfo);
+
+    /* DEBUG (below VERBOSE) + allow-list mismatch: only the ERROR line is emitted; the
+     * claim value never reaches the system log. */
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.case_sensitive = 1;
+    cfg.loglevel = LOGLEVEL_DEBUG;
+    strncpy(cfg.allow_groups, "sysadmins", sizeof(cfg.allow_groups) - 1);
+    uinfo = json_tokener_parse("{\"groups\":[\"users\",\"developers\"]}");
+    assert_non_null(uinfo);
+    g_captured_syslog_calls = 0;
+    g_captured_syslog_line[0] = '\0';
+    g_captured_syslog_prev_line[0] = '\0';
+    g_captured_syslog_priority = -1;
+    assert_int_equal(verify_group_membership(uinfo, &cfg, pamh), 0);
+    assert_int_equal(g_captured_syslog_calls, 1);
+    assert_string_equal(g_captured_syslog_line,
+                        "Group authorization failed: no group/role in claim 'groups' satisfies the allow list");
+    json_object_put(uinfo);
+
+    assert_int_equal(pam_end(pamh, PAM_SUCCESS), PAM_SUCCESS);
+}
+
+/**
+ * @brief Unit test pinning the LOGLEVEL_VERBOSE-only dump of every UserInfo claim.
+ *
+ * At `loglevel = verbose`, `verify_userinfo_identity()` dumps every claim returned by the
+ * provider (claim name + compact JSON value) so an operator can see exactly what the IdP
+ * sent; at DEBUG (below VERBOSE) no claim name/value dump reaches the system log — only
+ * the PII-safe payload receipt (size + configured claim field).
+ *
+ * @param[in,out] state CMocka test state context (unused).
+ */
+static void test_verify_userinfo_identity_verbose_claim_dump(void **state) {
+    (void)state;
+    static struct pam_conv test_pam_conv = {test_pam_noop_conv, NULL};
+    pam_handle_t *pamh = NULL;
+    assert_int_equal(pam_start("pam_oidc_device_test", "probeuser", &test_pam_conv, &pamh), PAM_SUCCESS);
+    assert_non_null(pamh);
+
+    config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.case_sensitive = 1;
+    cfg.loglevel = LOGLEVEL_VERBOSE;
+    (void)copy_checked(cfg.claim_field, sizeof(cfg.claim_field), "preferred_username");
+    (void)copy_checked(cfg.claim_regex, sizeof(cfg.claim_regex), "^([a-z]+)$");
+    cfg.claim_capture_group = 1;
+
+    struct json_object *uinfo = json_tokener_parse(
+        "{\"preferred_username\":\"alice\",\"email\":\"alice@example.com\",\"groups\":[\"devs\",\"ops/infra\"]}");
+    assert_non_null(uinfo);
+
+    /* VERBOSE: every claim is dumped (name + compact JSON value), regardless of hash order. */
+    reset_captured_syslog_ring();
+    g_captured_syslog_calls = 0;
+    assert_int_equal(verify_userinfo_identity(pamh, &cfg, LOGLEVEL_VERBOSE, "alice", uinfo, 123, NULL), PAM_SUCCESS);
+    assert_true(captured_syslog_contains("UserInfo claim 'preferred_username': \"alice\""));
+    assert_true(captured_syslog_contains("UserInfo claim 'email': \"alice@example.com\""));
+    assert_true(captured_syslog_contains("UserInfo claim 'groups': [\"devs\",\"ops/infra\"]"));
+    /* Slashes must reach the log unescaped (copy-paste safe), never backslash-slash. */
+    assert_false(captured_syslog_contains("UserInfo claim 'groups': [\"devs\",\"ops\\/infra\"]"));
+    assert_false(captured_syslog_contains("UserInfo claim list truncated"));
+
+    /* DEBUG (below VERBOSE): no claim name/value dump; only the PII-safe receipt. */
+    cfg.loglevel = LOGLEVEL_DEBUG;
+    reset_captured_syslog_ring();
+    assert_int_equal(verify_userinfo_identity(pamh, &cfg, LOGLEVEL_DEBUG, "alice", uinfo, 123, NULL), PAM_SUCCESS);
+    assert_false(captured_syslog_contains("UserInfo claim '"));
+    assert_false(captured_syslog_contains("UserInfo claim ("));
+    assert_true(captured_syslog_contains("UserInfo claim payload received"));
+
+    json_object_put(uinfo);
+    assert_int_equal(pam_end(pamh, PAM_SUCCESS), PAM_SUCCESS);
+}
+
+/**
  * @brief Initializes a config_t with the same defaults load_config() applies before parsing.
  *
  * parse_config_file() only writes keys present in the stream, so tests that assert on
@@ -2628,6 +3127,7 @@ static void init_config_defaults(config_t *cfg) {
     cfg->max_poll_seconds = 120;
     cfg->case_sensitive = 1;
     cfg->show_expiry = 1;
+    cfg->clickable_url = 0; /* off (load_config default) */
     cfg->loglevel = LOGLEVEL_INFO;
     cfg->deny_system_uids = 1;
     cfg->system_uid_min = 0;
@@ -2636,6 +3136,7 @@ static void init_config_defaults(config_t *cfg) {
     cfg->clock_skew_leeway = 60;
     cfg->require_exp_claim = 0;
     (void)copy_checked(cfg->group_claim_field, sizeof(cfg->group_claim_field), "groups");
+    (void)copy_checked(cfg->group_claim_delimiter, sizeof(cfg->group_claim_delimiter), ",");
     /* Keep in sync with load_config() defaults. */
     cfg->qr_enabled = 0;
     cfg->qr_style = QR_STYLE_UTF8;
@@ -2653,6 +3154,222 @@ static void init_config_defaults(config_t *cfg) {
  * @return Opened FILE* for parse_config_file(), or NULL on allocation failure.
  */
 static FILE *open_config_stream(const char *text) { return fmemopen((void *)text, strlen(text), "r"); }
+
+/** @brief Last PAM_TEXT_INFO message delivered to test_pam_capture_conv(), NUL-terminated. */
+static char g_captured_text_info[4096];
+static size_t g_captured_text_info_len = 0;
+
+/**
+ * @brief PAM conversation capturing PAM_TEXT_INFO messages and accepting all prompts.
+ *
+ * @param[in]  num_messages Number of PAM messages in this round trip.
+ * @param[in]  message      PAM messages to present.
+ * @param[out] response     PAM responses to fill in (all prompts accepted with resp=NULL).
+ * @param[in]  appdata_ptr  Opaque application data (unused).
+ * @return PAM_SUCCESS, or PAM_BUF_ERR on response allocation failure.
+ */
+static int test_pam_capture_conv(int num_messages, const struct pam_message **message, struct pam_response **response,
+                                 void *appdata_ptr) {
+    int i;
+    (void)appdata_ptr;
+    for (i = 0; i < num_messages; i++) {
+        if (message[i] != NULL && message[i]->msg != NULL && message[i]->msg[0] != '\0' &&
+            message[i]->msg_style == PAM_TEXT_INFO) {
+            g_captured_text_info_len = strlen(message[i]->msg);
+            if (g_captured_text_info_len >= sizeof(g_captured_text_info)) {
+                g_captured_text_info_len = sizeof(g_captured_text_info) - 1;
+            }
+            memcpy(g_captured_text_info, message[i]->msg, g_captured_text_info_len);
+            g_captured_text_info[g_captured_text_info_len] = '\0';
+        }
+        if (response[i] == NULL) {
+            response[i] = malloc(sizeof(struct pam_response));
+            if (response[i] == NULL) {
+                return PAM_BUF_ERR;
+            }
+            response[i]->resp = NULL;
+            response[i]->resp_retcode = 0;
+        }
+    }
+    return PAM_SUCCESS;
+}
+
+/**
+ * @brief Unit test verifying the three-state `clickable_url` parser (auto/true/false).
+ *
+ * @param[in,out] state CMocka test state context (unused).
+ */
+static void test_parse_config_file_clickable_url_modes(void **state) {
+    (void)state;
+    static const char *const prefix = "[oauth]\n"
+                                      "client_id = test-client\n"
+                                      "device_authorization_endpoint = https://idp.example.com/device\n"
+                                      "token_endpoint = https://idp.example.com/token\n"
+                                      "userinfo_endpoint = https://idp.example.com/userinfo\n"
+                                      "[claim]\n"
+                                      "claim_regex = ^([a-zA-Z0-9._-]+)$\n"
+                                      "[prompt]\n";
+    config_t cfg;
+    char text[512];
+    FILE *f;
+
+    init_config_defaults(&cfg); /* clickable_url = 0 (off) */
+
+    snprintf(text, sizeof(text),
+             "%s"
+             "clickable_url = auto\n",
+             prefix);
+    f = open_config_stream(text);
+    assert_non_null(f);
+    assert_int_equal(parse_config_file(f, &cfg, NULL), 0);
+    fclose(f);
+    assert_int_equal(cfg.clickable_url, 2);
+
+    snprintf(text, sizeof(text),
+             "%s"
+             "clickable_url = AUTO\n",
+             prefix);
+    f = open_config_stream(text);
+    assert_non_null(f);
+    assert_int_equal(parse_config_file(f, &cfg, NULL), 0);
+    fclose(f);
+    assert_int_equal(cfg.clickable_url, 2);
+
+    snprintf(text, sizeof(text),
+             "%s"
+             "clickable_url = true\n",
+             prefix);
+    f = open_config_stream(text);
+    assert_non_null(f);
+    assert_int_equal(parse_config_file(f, &cfg, NULL), 0);
+    fclose(f);
+    assert_int_equal(cfg.clickable_url, 1);
+
+    snprintf(text, sizeof(text),
+             "%s"
+             "clickable_url = 1\n",
+             prefix);
+    f = open_config_stream(text);
+    assert_non_null(f);
+    assert_int_equal(parse_config_file(f, &cfg, NULL), 0);
+    fclose(f);
+    assert_int_equal(cfg.clickable_url, 1);
+
+    snprintf(text, sizeof(text),
+             "%s"
+             "clickable_url = false\n",
+             prefix);
+    f = open_config_stream(text);
+    assert_non_null(f);
+    assert_int_equal(parse_config_file(f, &cfg, NULL), 0);
+    fclose(f);
+    assert_int_equal(cfg.clickable_url, 0);
+
+    snprintf(text, sizeof(text),
+             "%s"
+             "clickable_url = sometimes\n",
+             prefix);
+    f = open_config_stream(text);
+    assert_non_null(f);
+    assert_int_equal(parse_config_file(f, &cfg, NULL), -1);
+    fclose(f);
+    assert_int_equal(cfg.clickable_url, 0); /* rejected value leaves the member untouched */
+}
+
+/**
+ * @brief Unit test verifying `[prompt] clickable_url = auto` resolves OSC 8 rendering
+ *        from the PAM session environment at prompt time.
+ *
+ * Positive identifications (TERM_PROGRAM allow-list; VTE_VERSION >= 5800) render the OSC 8
+ * decoration; known-negative or unknown terminals keep the plain URL with no control
+ * bytes; explicit true/false overrides beat the environment in both directions.
+ *
+ * @param[in,out] state CMocka test state context (unused).
+ */
+static void test_present_signin_prompt_clickable_url_auto(void **state) {
+    (void)state;
+    static struct pam_conv capture_conv = {test_pam_capture_conv, NULL};
+    pam_handle_t *pamh = NULL;
+    config_t cfg;
+    device_auth_t dev;
+
+    memset(&dev, 0, sizeof(dev));
+    dev.verification_uri = "https://auth.edu/dev";
+    dev.verification_uri_complete = "https://auth.edu/dev?c=1";
+    dev.user_code = "BCD-123";
+    dev.expires_in = 0;
+
+    init_config_defaults(&cfg); /* clickable_url = 0 (off, the load_config default) */
+
+    assert_int_equal(pam_start("pam_oidc_device_test", "probeuser", &capture_conv, &pamh), PAM_SUCCESS);
+    assert_non_null(pamh);
+    /* Make the outcome independent of the host environment. */
+    (void)pam_putenv(pamh, "TERM_PROGRAM");
+    (void)pam_putenv(pamh, "VTE_VERSION");
+
+    /* The off default stays plain even on a positively identified terminal. */
+    assert_int_equal(pam_putenv(pamh, "TERM_PROGRAM=iTerm.app"), 0);
+    g_captured_text_info_len = 0;
+    assert_int_equal(present_signin_prompt(pamh, &cfg, LOGLEVEL_NONE, &dev), PAM_SUCCESS);
+    assert_null(strchr(g_captured_text_info, '\x1b'));
+
+    /* Opt into auto: positive TERM_PROGRAM identification -> OSC 8 decoration. */
+    cfg.clickable_url = 2;
+    g_captured_text_info_len = 0;
+    assert_int_equal(present_signin_prompt(pamh, &cfg, LOGLEVEL_NONE, &dev), PAM_SUCCESS);
+    assert_true(strstr(g_captured_text_info, "\x1b]8;;https://auth.edu/dev?c=1\x07") != NULL);
+
+    /* Known-negative terminal (macOS Terminal.app) -> plain URL, no control bytes. */
+    assert_int_equal(pam_putenv(pamh, "TERM_PROGRAM=Apple_Terminal"), 0);
+    g_captured_text_info_len = 0;
+    assert_int_equal(present_signin_prompt(pamh, &cfg, LOGLEVEL_NONE, &dev), PAM_SUCCESS);
+    assert_null(strchr(g_captured_text_info, '\x1b'));
+    assert_true(strstr(g_captured_text_info, "https://auth.edu/dev?c=1") != NULL);
+
+    /* VTE terminals: >= 0.58 (5800) decorates, older stays plain; the boundary is pinned
+     * on both sides (5800 decorates, 5799 stays plain). */
+    assert_int_equal(pam_putenv(pamh, "TERM_PROGRAM"), 0);
+    assert_int_equal(pam_putenv(pamh, "VTE_VERSION=6800"), 0);
+    g_captured_text_info_len = 0;
+    assert_int_equal(present_signin_prompt(pamh, &cfg, LOGLEVEL_NONE, &dev), PAM_SUCCESS);
+    assert_true(strstr(g_captured_text_info, "\x1b]8;;https://auth.edu/dev?c=1\x07") != NULL);
+
+    assert_int_equal(pam_putenv(pamh, "VTE_VERSION=5800"), 0);
+    g_captured_text_info_len = 0;
+    assert_int_equal(present_signin_prompt(pamh, &cfg, LOGLEVEL_NONE, &dev), PAM_SUCCESS);
+    assert_true(strstr(g_captured_text_info, "\x1b]8;;https://auth.edu/dev?c=1\x07") != NULL);
+
+    assert_int_equal(pam_putenv(pamh, "VTE_VERSION=5799"), 0);
+    g_captured_text_info_len = 0;
+    assert_int_equal(present_signin_prompt(pamh, &cfg, LOGLEVEL_NONE, &dev), PAM_SUCCESS);
+    assert_null(strchr(g_captured_text_info, '\x1b'));
+
+    assert_int_equal(pam_putenv(pamh, "VTE_VERSION=5400"), 0);
+    g_captured_text_info_len = 0;
+    assert_int_equal(present_signin_prompt(pamh, &cfg, LOGLEVEL_NONE, &dev), PAM_SUCCESS);
+    assert_null(strchr(g_captured_text_info, '\x1b'));
+
+    /* Nothing identified -> plain (the safe direction). */
+    assert_int_equal(pam_putenv(pamh, "VTE_VERSION"), 0);
+    g_captured_text_info_len = 0;
+    assert_int_equal(present_signin_prompt(pamh, &cfg, LOGLEVEL_NONE, &dev), PAM_SUCCESS);
+    assert_null(strchr(g_captured_text_info, '\x1b'));
+
+    /* Explicit true beats a known-negative terminal; explicit false beats a known one. */
+    assert_int_equal(pam_putenv(pamh, "TERM_PROGRAM=Apple_Terminal"), 0);
+    cfg.clickable_url = 1;
+    g_captured_text_info_len = 0;
+    assert_int_equal(present_signin_prompt(pamh, &cfg, LOGLEVEL_NONE, &dev), PAM_SUCCESS);
+    assert_true(strstr(g_captured_text_info, "\x1b]8;;https://auth.edu/dev?c=1\x07") != NULL);
+
+    assert_int_equal(pam_putenv(pamh, "TERM_PROGRAM=iTerm.app"), 0);
+    cfg.clickable_url = 0;
+    g_captured_text_info_len = 0;
+    assert_int_equal(present_signin_prompt(pamh, &cfg, LOGLEVEL_NONE, &dev), PAM_SUCCESS);
+    assert_null(strchr(g_captured_text_info, '\x1b'));
+
+    assert_int_equal(pam_end(pamh, PAM_SUCCESS), PAM_SUCCESS);
+}
 
 /**
  * @brief Unit test verifying parse_config_file accepts a minimal valid configuration.
@@ -2688,11 +3405,13 @@ static void test_parse_config_file_minimal_valid(void **state) {
     assert_int_equal(cfg.max_poll_seconds, 120);
     assert_int_equal(cfg.case_sensitive, 1);
     assert_int_equal(cfg.show_expiry, 1);
+    assert_int_equal(cfg.clickable_url, 0); /* default off */
     assert_int_equal(cfg.loglevel, LOGLEVEL_INFO);
     assert_int_equal(cfg.deny_system_uids, 1);
     assert_int_equal(cfg.system_uid_min, 0);
     assert_int_equal(cfg.system_uid_max, 999);
     assert_string_equal(cfg.group_claim_field, "groups");
+    assert_string_equal(cfg.group_claim_delimiter, ",");
     assert_int_equal(cfg.use_pkce, 0);
     /* QR defaults preserved when the [qr] section is absent. */
     assert_int_equal(cfg.qr_enabled, 0);
@@ -2822,9 +3541,11 @@ static void test_parse_config_file_full_sections(void **state) {
                                     "deny_groups = terminated\n"
                                     "enforce_groups = yes\n"
                                     "group_claim_field = roles\n"
+                                    "group_claim_delimiter = ;\n"
                                     "[prompt]\n"
                                     "init_message = Code: %s\n"
                                     "show_expiry = false\n"
+                                    "clickable_url = false\n"
                                     "[runtime]\n"
                                     "max_poll_seconds = 60\n"
                                     "loglevel = verbose\n"
@@ -2864,8 +3585,10 @@ static void test_parse_config_file_full_sections(void **state) {
     assert_string_equal(cfg.deny_groups, "terminated");
     assert_int_equal(cfg.enforce_groups, 1);
     assert_string_equal(cfg.group_claim_field, "roles");
+    assert_string_equal(cfg.group_claim_delimiter, ";");
     assert_string_equal(cfg.init_message, "Code: %s");
     assert_int_equal(cfg.show_expiry, 0);
+    assert_int_equal(cfg.clickable_url, 0);
     assert_int_equal(cfg.max_poll_seconds, 60);
     assert_int_equal(cfg.loglevel, LOGLEVEL_VERBOSE);
     assert_int_equal(cfg.verify_jwt_claims, 1);
@@ -2881,6 +3604,60 @@ static void test_parse_config_file_full_sections(void **state) {
     assert_int_equal(cfg.qr_vertical_quiet_zone, 2);
     assert_int_equal(cfg.qr_ec_level, QR_EC_HIGH);
     assert_int_equal(cfg.qr_uri_complete, 0);
+}
+
+/**
+ * @brief Unit test for `group_claim_delimiter` parsing: a valid single printable character
+ *        is accepted; multi-character, empty, and duplicate values fail the whole parse.
+ *
+ * @param[in,out] state CMocka test state context (unused).
+ */
+static void test_parse_group_claim_delimiter(void **state) {
+    (void)state;
+    config_t cfg;
+    char text[512];
+
+    snprintf(text, sizeof(text),
+             "[oauth]\n"
+             "client_id = ci\n"
+             "device_authorization_endpoint = https://idp.example.com/device\n"
+             "token_endpoint = https://idp.example.com/token\n"
+             "userinfo_endpoint = https://idp.example.com/userinfo\n"
+             "[claim]\n"
+             "claim_regex = ^([a-zA-Z0-9._-]+)$\n"
+             "[access]\n"
+             "group_claim_delimiter = ;\n");
+    init_config_defaults(&cfg);
+    FILE *f = open_config_stream(text);
+    assert_non_null(f);
+    assert_int_equal(parse_config_file(f, &cfg, NULL), 0);
+    fclose(f);
+    assert_string_equal(cfg.group_claim_delimiter, ";");
+
+    /* Every malformed `group_claim_delimiter` entry must fail the whole parse. */
+    static const char *const bad_entries[] = {
+        "group_claim_delimiter = ab\n",
+        "group_claim_delimiter = \n",
+        "group_claim_delimiter = ;\ngroup_claim_delimiter = |\n",
+    };
+    for (size_t i = 0; i < sizeof(bad_entries) / sizeof(bad_entries[0]); i++) {
+        snprintf(text, sizeof(text),
+                 "[oauth]\n"
+                 "client_id = ci\n"
+                 "device_authorization_endpoint = https://idp.example.com/device\n"
+                 "token_endpoint = https://idp.example.com/token\n"
+                 "userinfo_endpoint = https://idp.example.com/userinfo\n"
+                 "[claim]\n"
+                 "claim_regex = ^([a-zA-Z0-9._-]+)$\n"
+                 "[access]\n"
+                 "%s",
+                 bad_entries[i]);
+        memset(&cfg, 0, sizeof(cfg));
+        f = open_config_stream(text);
+        assert_non_null(f);
+        assert_int_equal(parse_config_file(f, &cfg, NULL), -1);
+        fclose(f);
+    }
 }
 
 /**
@@ -4056,8 +4833,12 @@ int main(void) {
         cmocka_unit_test(test_jwt_valid_metadata),
         cmocka_unit_test(test_jwt_expired_token),
         cmocka_unit_test(test_jwt_mismatch_claims),
+        cmocka_unit_test(test_jwt_claim_dump_debug_and_above),
         cmocka_unit_test(test_jwt_unconfigured_binding_fail_closed),
         cmocka_unit_test(test_jwt_audience_array),
+        cmocka_unit_test(test_jwt_audience_comma_bearing_value),
+        cmocka_unit_test(test_jwt_audience_comma_list),
+        cmocka_unit_test(test_jwt_audience_mismatch_length),
         cmocka_unit_test(test_jwt_numeric_date_and_exp_policy),
         cmocka_unit_test(test_jwt_non_finite_claims_rejected),
         cmocka_unit_test(test_jwt_malformed_structure),
@@ -4078,9 +4859,13 @@ int main(void) {
         cmocka_unit_test(test_verify_user_access_large_entry),
         cmocka_unit_test(test_verify_group_membership_lists),
         cmocka_unit_test(test_verify_group_membership_deny_only_fail_closed),
+        cmocka_unit_test(test_verify_group_membership_verbose_claim_log),
+        cmocka_unit_test(test_verify_userinfo_identity_verbose_claim_dump),
+        cmocka_unit_test(test_verify_group_membership_delimiter),
         cmocka_unit_test(test_parse_config_file_minimal_valid),
         cmocka_unit_test(test_parse_config_file_claim_regex_required),
         cmocka_unit_test(test_parse_config_file_full_sections),
+        cmocka_unit_test(test_parse_group_claim_delimiter),
         cmocka_unit_test(test_parse_config_file_missing_required),
         cmocka_unit_test(test_parse_config_file_duplicate_key),
         cmocka_unit_test(test_parse_config_file_key_before_section),
@@ -4125,6 +4910,8 @@ int main(void) {
         cmocka_unit_test(test_qr_render_verification_code),
         cmocka_unit_test(test_qr_render_golden_utf8),
         cmocka_unit_test(test_qr_scan_roundtrip),
+        cmocka_unit_test(test_parse_config_file_clickable_url_modes),
+        cmocka_unit_test(test_present_signin_prompt_clickable_url_auto),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);

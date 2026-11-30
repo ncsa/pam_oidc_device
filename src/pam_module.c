@@ -42,13 +42,12 @@ static int timespec_before(const struct timespec *a, const struct timespec *b) {
 
 /*
  * Fixed capacities of the form-field tables that build the device-authorization
- * and token request bodies. Both are exactly at capacity today: the device
- * request carries client_id, [client_secret], [scope], code_challenge and
- * code_challenge_method (5 with secret + scope + PKCE) and the token request
- * carries client_id, [client_secret], grant_type, device_code and
- * code_verifier (5 with secret + PKCE). form_field_append() enforces these
- * bounds at runtime, so adding a future parameter that exceeds them fails
- * safe (PAM_BUF_ERR) instead of silently overflowing the stack arrays.
+ * and token request bodies: the device request carries client_id,
+ * [client_secret], [scope], code_challenge and code_challenge_method (up to 5),
+ * and the token request carries client_id, [client_secret], grant_type,
+ * device_code and code_verifier (up to 5). form_field_append() enforces these
+ * bounds at runtime, so a parameter set that exceeds them fails safe
+ * (PAM_BUF_ERR) instead of overflowing the stack arrays.
  */
 #define DEVICE_FORM_MAX_FIELDS 5
 #define TOKEN_FORM_MAX_FIELDS 5
@@ -172,11 +171,10 @@ static int build_form_postfields(CURL *curl, const char **keys, const char **val
  * scrubs every string buffer (content plus the terminating NUL) with `secure_memzero()` so
  * the caller can safely release the tree immediately afterwards.
  *
- * The recursion is inherently bounded by json-c's maximum parse depth, so a
- * provider JSON document can never drive the stack depth without limit.
- *
- * Exported via include/pam_oidc_device.h so that src/jwt.c can scrub
- * provider-parsed ID-token payload trees before json_object_put().
+ * The recursion is bounded by json-c's maximum parse depth, so a provider JSON
+ * document cannot drive the stack depth without limit. Declared in
+ * include/pam_oidc_device.h so that src/jwt.c can scrub provider-parsed token
+ * payload trees before json_object_put().
  *
  * @param[in] obj Root json-c node to scrub (any type, or NULL).
  */
@@ -212,8 +210,7 @@ void secure_zero_json_tree(struct json_object *obj) { // NOLINT(misc-no-recursio
  *
  * The provider asks for polling 5 s less frequently: bump the interval by 5 s,
  * clamped to `MAX_SUPPORTED_POLL_INTERVAL` (an interval already at — or within
- * 5 s of — the supported maximum stays at the maximum). Extracted from the
- * polling loop so the arithmetic is unit-testable.
+ * 5 s of — the supported maximum stays at the maximum).
  *
  * @param[in] interval Current poll interval in seconds (>= `MIN_POLL_INTERVAL`).
  * @return Next poll interval in seconds.
@@ -227,7 +224,6 @@ int poll_interval_after_slow_down(int interval) {
  *
  * Double the interval, clamped to `MAX_SUPPORTED_POLL_INTERVAL` (an interval
  * already more than half the supported maximum stays at the maximum).
- * Extracted from the polling loop so the arithmetic is unit-testable.
  *
  * @param[in] interval Current poll interval in seconds (>= `MIN_POLL_INTERVAL`).
  * @return Next poll interval in seconds.
@@ -614,9 +610,9 @@ int poll_for_access_token(pam_handle_t *pamh, const config_t *cfg, loglevel_t lo
         first_poll = 0;
 
         /* Deadline budget for this request, from the pure (clock-injected) helper.
-         * A clock-read failure is folded into "deadline reached", matching the
-         * original combined condition. The clock is re-read here so the budget
-         * reflects the post-sleep time, not the scheduling decision's snapshot. */
+         * A clock-read failure is treated as "deadline reached". The clock is
+         * re-read here so the budget reflects the post-sleep time, not the
+         * scheduling decision's snapshot. */
         long req_timeout_ms = 0;
         int budget_ok = 0;
         if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
@@ -809,7 +805,8 @@ int poll_for_access_token(pam_handle_t *pamh, const config_t *cfg, loglevel_t lo
  *    (see request_device_authorization()).
  * 4. Displays the sign-in instructions to the user via a PAM conversation message (`PAM_TEXT_INFO`),
  *    optionally preceded by a scannable terminal QR code of the verification URI (`[qr]` section).
- *    A `PAM_PROMPT_ECHO_ON` "Press [Enter] to begin..." prompt is then issued; polling starts
+ *    A `PAM_PROMPT_ECHO_ON` "press [Enter] after opening the sign-in link" prompt is then
+ *    issued; polling starts
  *    only after the user presses Enter. This round-trip flushes the buffered `PAM_TEXT_INFO`
  *    prompt to OpenSSH keyboard-interactive clients (which otherwise only render it when a
  *    subsequent prompt triggers a `USERINFO` round-trip) while acting as a synchronization
@@ -819,8 +816,8 @@ int poll_for_access_token(pam_handle_t *pamh, const config_t *cfg, loglevel_t lo
  * 6. Performs local JWT metadata verification (exp, nbf, iss, aud) if enabled.
  * 7. Queries provider UserInfo endpoint with access token.
  * 8. Logs a PII-safe UserInfo receipt record (size + claim field) at debug level; the
- *    troubleshooting (verbose) level additionally lists claim NAMES only — claim values are
- *    never logged. When local JWT inspection is enabled, the JWT `sub` claim is also
+ *    troubleshooting (verbose) level additionally dumps every UserInfo claim (name + compact
+ *    JSON value) for claim-matching troubleshooting. When local JWT inspection is enabled, the JWT `sub` claim is also
  *    cross-checked against the UserInfo `sub` claim (token-substitution defense).
  * 9. Verifies user identity claim against `PAM_USER` via `verify_claim`.
  * 10. Evaluates group membership via `verify_group_membership` if enabled and returns `PAM_PERM_DENIED` on denial.

@@ -13,6 +13,11 @@
 > **Companion.** Machine-oriented memory of prior AI work (decisions, gotchas, verification
 > status) is kept separately in [`.agents/memory.md`](.agents/memory.md) and must be read before
 > starting any significant task — see [§7](#7-machine-memory-log-protocol-agentsmemorymd).
+> A host-local, git-ignored companion,
+> [`.agents/memory.local.md`](.agents/memory.local.md), tracks *this machine's* environment
+> failures (terminal/CLI quirks, container setup, tool version skew) and their workarounds;
+> read it if present, and record recurring local-environment failures there — not in
+> `memory.md` (code/protocol only).
 
 ---
 
@@ -35,7 +40,7 @@
 
 ## 1. Project Overview & Architecture
 
-- **Project identity:** `pam_oidc_device` (v0.3.6, see `include/metadata.h`) is a Linux Pluggable
+- **Project identity:** `pam_oidc_device` (v0.3.7, see `include/metadata.h`) is a Linux Pluggable
   Authentication Module (PAM) written in C.
 - **Core purpose:** out-of-band user authentication via the OAuth 2.0 Device Authorization Grant
   (RFC 8628) and OpenID Connect (OIDC), extended with PKCE (RFC 7636).
@@ -276,6 +281,15 @@ failing native build on macOS as a code defect — it is an environment limitati
 **Preferred local workaround — a Linux container that mirrors CI** (Docker, OrbStack, colima, or
 UTM):
 
+> **Prefer an existing long-lived container when one is configured on this host** (e.g.
+> `pamed-review`: `ubuntu:24.04`, repo bind-mounted at `/work`, all gate dependencies
+> preinstalled). Verify it first — `docker inspect <name> --format '{{json .Mounts}}
+> {{.Config.Image}}'` — then drive the gates with `docker exec <name> make …` instead of
+> re-running the one-shot recipe below (which re-resolves/reinstalls packages on every
+> invocation and drifts from the pinned setup). Long-lived container specifics and any
+> host-specific container gotchas belong in `.agents/memory.local.md`, not in this file.
+> Use the recipe below only when no such container exists:
+
 ```bash
 docker run -it --rm \
   -v "$PWD:/work" -w /work \
@@ -376,7 +390,17 @@ The rules in this section are **non-negotiable** for any code you write or revie
   characters: provider URLs via `is_valid_https_url` and user codes via `is_safe_user_code`.
 - The prompt template is confined to the root-owned, permission-restricted config file, and the
   fully rendered prompt is validated line-by-line by `is_safe_terminal_string` inside
-  `render_prompt_message()` (newlines permitted; all other bytes must be printable ASCII).
+  `render_prompt_message()` (newlines permitted; well-formed OSC 8 terminal-hyperlink sequences
+  carrying valid https:// URIs are the only other non-printable bytes tolerated — stripped and
+  re-validated by `strip_osc8_hyperlinks()` before the line check; everything else must be
+  printable ASCII).
+- `[prompt] clickable_url` defaults to `false` (0 — the OSC 8 decoration is opt-in). The
+  tri-state sentinel 2 (`auto`, like `use_pkce`) is available and resolves via
+  `terminal_supports_osc8()` from the PAM session environment (`TERM_PROGRAM`
+  allow-list: iTerm.app/WezTerm/kitty/Alacritty/foot/WindowsTerminal; `VTE_VERSION` >= 5800)
+  BEFORE rendering — safe direction only: unknown terminals get the plain URL, and the value can
+  at most reproduce explicit `true` (the link target is always the provider's own validated
+  https URL; the rendered-prompt safety check applies regardless).
 - Ensure cURL global state is initialized thread-safely via `pthread_once`.
 
 ### 4.4 Timing & timeouts
@@ -486,6 +510,13 @@ AI-assisted work on this repo — **not** a user-facing changelog (that is `CHAN
   and promote any durable, reusable takeaway into its **Standing Invariants** section.
 - **Do NOT:** log trivial / format-only edits, or duplicate what `CHANGELOG.md` already records
   for end users.
+- **Local environment failures go in `.agents/memory.local.md`, not here:** persistent
+  *host-environment* failures — mangled heredocs, flakey terminal output, containers that
+  build/mount incorrectly, tool install or version skew — belong in
+  [`.agents/memory.local.md`](.agents/memory.local.md) (git-ignored, per-host) with the
+  working workaround recorded beside the failure; prune its stale entries. `memory.md` keeps
+  only code-, protocol-, and verification-level content, so host-specific detail never leaks
+  into the committed memory.
 - Every entry must state **verification status** explicitly — what was verified locally vs. what
   still requires the Linux gates / CI.
 
@@ -523,7 +554,7 @@ AI-assisted work on this repo — **not** a user-facing changelog (that is `CHAN
 - **Guide navigation & link labels (WCAG 2.4.4 / 2.4.5):** every long guide
   (4+ H2 sections: `docs/getting-started.md`, `docs/testing.md`,
   `docs/jwt-validation.md`, `docs/access-control.md`, `docs/threat-model.md`,
-  `docs/security.md`, `docs/device-flow.md`)
+  `docs/device-flow.md`)
   begins with a `## Table of Contents` in the threat-model format; link labels
   are descriptive and context-unique (no bare-URL labels, no repeated
   unanchored link text); prose uses words, not symbols — no `≠` and no inline
