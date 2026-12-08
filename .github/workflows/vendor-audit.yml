@@ -12,9 +12,10 @@ name: Vendor Drift Audit
 #   - upstream has advanced past the pin and needs review / re-vendoring
 #     (exit code 2; re-vendoring procedure in third_party/qrcodegen/AUTHORS).
 #
-# No build dependencies are required: the audit is pure shell/curl/python3
-# (all present on the ubuntu-latest runner), so it must keep passing on a
-# bare checkout.
+# No build dependencies are required beyond git/curl/python3 (all present on
+# the ubuntu-latest runner — git applies the local-deviations patch in step 3,
+# so a minimal container without git fails cleanly with exit 3), so it must
+# keep passing on a bare checkout.
 
 on:
   schedule:

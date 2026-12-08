@@ -14,8 +14,9 @@
  * camera — the "real terminal conditions" leg of the verification.
  *
  * The harness links only src/qr.c + third_party/qrcodegen/qrcodegen.c and
- * therefore supplies the single logging sink qr.c calls on error paths (the
- * real implementation lives in the PAM module). No PAM/curl/json-c linkage
+ * therefore supplies the module functions qr.c calls: the logging sink
+ * (pam_oauth_log) and the secure_memzero scrub primitive. The real
+ * implementations live in the PAM module. No PAM/curl/json-c linkage
  * is needed; the PAM headers are only used for the types.
  *
  * Build (Linux, matching the CI qr-scan-audit job):
@@ -50,6 +51,22 @@ void pam_oauth_log(pam_handle_t *pamh, loglevel_t cfg_level, loglevel_t msg_leve
     va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
     va_end(ap);
+}
+
+/* The module's scrub primitive (src/config.c), supplied locally so the harness
+ * stays free of module linkage: qr.c scrubs its encoder codeword scratch and
+ * (in qr_render_verification_code) the packed module grid with it. The body is
+ * a faithful copy of the module implementation; keep it in sync with
+ * src/config.c. The signature is pinned by include/pam_oidc_device.h, which
+ * both translation units compile against. */
+void secure_memzero(void *v, size_t n) {
+    if (!v || n == 0) {
+        return;
+    }
+    volatile unsigned char *p = (volatile unsigned char *)v;
+    while (n--) {
+        *p++ = 0;
+    }
 }
 
 static int write_art_file(const char *path, const char *art) {

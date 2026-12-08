@@ -1,0 +1,32 @@
+# Dependabot configuration — pam_oidc_device.
+#
+# This project is pure C with no package manifest (no npm, Maven, Go modules,
+# or similar), so the only ecosystem Dependabot can act on is GitHub Actions
+# itself: it keeps the SHA-pinned action references in .github/workflows/
+# current. The workflows pin actions by commit SHA with a version comment
+# (e.g. `actions/checkout@<sha> # v7.0.1`), which Dependabot understands and
+# updates together.
+#
+# What Dependabot deliberately does NOT manage here:
+#   - Runtime dependencies (Linux-PAM, libcurl, json-c, OpenSSL) come from
+#     each distribution's package manager and security-update channel; the
+#     module never bundles them (see THIRD_PARTY_NOTICES.md).
+#   - The vendored QR encoder (third_party/qrcodegen/) is provenance-pinned
+#     and drift-audited by .github/workflows/vendor-audit.yml — re-vendoring
+#     is a deliberate, recorded procedure (third_party/qrcodegen/AUTHORS),
+#     never an automated bump.
+#   - Known-CVE exposure of the distro build images is covered by the monthly
+#     Trivy scan (.github/workflows/security-scan.yml).
+
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    commit-message:
+      prefix: "ci"
+    groups:
+      github-actions:
+        patterns:
+          - "*"

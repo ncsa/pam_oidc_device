@@ -1,0 +1,19 @@
+{
+  "SchemaVersion": 2,
+  "ArtifactName": "ubuntu:26.04",
+  "Results": [
+    {
+      "Target": "ubuntu:26.04 (ubuntu 26.04)",
+      "Class": "os-pkgs",
+      "Type": "ubuntu",
+      "Vulnerabilities": [
+        {
+          "VulnerabilityID": "CVE-2026-0003",
+          "PkgName": "openssl",
+          "InstalledVersion": "3.0.12",
+          "FixedVersion": "3.0.13-1"
+        }
+      ]
+    }
+  ]
+}

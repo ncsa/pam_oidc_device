@@ -1,0 +1,14 @@
+{
+  "SchemaVersion": 2,
+  "ArtifactName": "debian:13",
+  "Results": [
+    {
+      "Target": "debian:13 (debian 13.2)",
+      "Class": "os-pkgs",
+      "Type": "debian",
+      "Vulnerabilities": [
+        "CVE-2026-0005"
+      ]
+    }
+  ]
+}

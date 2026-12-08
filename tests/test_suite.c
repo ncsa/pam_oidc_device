@@ -97,6 +97,11 @@ static int proxy_tls_opt_version = -1;
 static CURLcode g_fake_curl_perform_rc = CURLE_OK;
 static long g_fake_curl_status_code = 0;
 static const char *g_fake_curl_body = NULL;
+/* When nonzero, the fake transport feeds g_fake_curl_body through the captured
+ * write callback in chunks of this many bytes (many write_callback()
+ * invocations per response) instead of one single call — exercising the
+ * response-buffer growth/move path the way a real chunked transfer does. */
+static size_t g_fake_write_chunk_size = 0;
 static test_write_cb g_fake_write_cb;
 static void *g_fake_write_data;
 
@@ -119,6 +124,7 @@ static void reset_fake_curl_transport(void) {
     g_fake_curl_perform_rc = CURLE_OK;
     g_fake_curl_status_code = 0;
     g_fake_curl_body = NULL;
+    g_fake_write_chunk_size = 0;
     g_fake_write_cb = NULL;
     g_fake_write_data = NULL;
     g_fake_curl_proxy[0] = '\0';
@@ -261,6 +267,28 @@ __attribute__((weak)) CURLcode curl_easy_setopt(CURL *curl, CURLoption option, .
     return CURLE_OK;
 }
 
+/* Feed a body through the captured write callback: in one single call, or —
+ * when g_fake_write_chunk_size is nonzero — in chunks of that size, driving
+ * the response buffer's growth/move path the way a real chunked transfer
+ * does. A short write stops the delivery (real libcurl would abort the
+ * transfer with CURLE_WRITE_ERROR). */
+static void fake_deliver_body(const char *body) {
+    if (g_fake_curl_perform_rc != CURLE_OK || body == NULL || !g_fake_write_cb) {
+        return;
+    }
+    const size_t len = strlen(body);
+    if (g_fake_write_chunk_size == 0) {
+        (void)g_fake_write_cb((void *)body, len, 1, g_fake_write_data);
+        return;
+    }
+    for (size_t off = 0; off < len; off += g_fake_write_chunk_size) {
+        const size_t n = (len - off < g_fake_write_chunk_size) ? (len - off) : g_fake_write_chunk_size;
+        if (g_fake_write_cb((void *)(body + off), n, 1, g_fake_write_data) != n) {
+            return;
+        }
+    }
+}
+
 __attribute__((weak)) CURLcode curl_easy_perform(CURL *curl) {
     (void)curl;
     g_fake_perform_count++;
@@ -269,15 +297,10 @@ __attribute__((weak)) CURLcode curl_easy_perform(CURL *curl) {
          * last entry once the script is exhausted. */
         int idx = (g_fake_step_index < g_fake_steps_count) ? g_fake_step_index++ : g_fake_steps_count - 1;
         g_fake_curl_status_code = g_fake_steps_codes[idx];
-        if (g_fake_curl_perform_rc == CURLE_OK && g_fake_steps_bodies[idx] && g_fake_write_cb) {
-            (void)g_fake_write_cb((void *)g_fake_steps_bodies[idx], strlen(g_fake_steps_bodies[idx]), 1,
-                                  g_fake_write_data);
-        }
+        fake_deliver_body(g_fake_steps_bodies[idx]);
         return g_fake_curl_perform_rc;
     }
-    if (g_fake_curl_perform_rc == CURLE_OK && g_fake_curl_body && g_fake_write_cb) {
-        (void)g_fake_write_cb((void *)g_fake_curl_body, strlen(g_fake_curl_body), 1, g_fake_write_data);
-    }
+    fake_deliver_body(g_fake_curl_body);
     return g_fake_curl_perform_rc;
 }
 
@@ -950,6 +973,51 @@ static void test_jwt_claim_dump_debug_and_above(void **state) {
 }
 
 /**
+ * @brief Regression test: a JSON null-valued JWT claim must not crash the DEBUG dump.
+ *
+ * json-c represents a JSON null claim value as a NULL object pointer:
+ * json_object_object_get_ex() reports the key as found while leaving the out
+ * parameter NULL, and json_object_to_json_string_ext(NULL, ...) returns json-c's
+ * static "null" literal in read-only memory. The DEBUG claim dump logs that
+ * representation like any other value but must never hand it to
+ * secure_memzero() — before the guard on the claim pointer was added, the scrub
+ * wrote to .rodata and crashed the calling process (SIGSEGV). A null `aud` must
+ * additionally fail the audience check closed (no candidate can match NULL).
+ *
+ * @param[in,out] state CMocka test state context (unused).
+ */
+static void test_jwt_claim_dump_null_claim(void **state) {
+    (void)state;
+    static struct pam_conv test_pam_conv = {test_pam_noop_conv, NULL};
+    pam_handle_t *pamh = NULL;
+    assert_int_equal(pam_start("pam_oidc_device_test", "probeuser", &test_pam_conv, &pamh), PAM_SUCCESS);
+    assert_non_null(pamh);
+
+    config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    strncpy(cfg.issuer, "https://sts.windows.net/tenant/", sizeof(cfg.issuer) - 1);
+    strncpy(cfg.audience, "00000003-0000-0000-c000-000000000000", sizeof(cfg.audience) - 1);
+    cfg.clock_skew_leeway = 60;
+    cfg.loglevel = LOGLEVEL_DEBUG;
+
+    /* Payload: {"iss":"https://sts.windows.net/tenant/","aud":null,"exp":2524608000} */
+    const char *null_aud_jwt =
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+        "eyJpc3MiOiJodHRwczovL3N0cy53aW5kb3dzLm5ldC90ZW5hbnQvIiwiYXVkIjpudWxsLCJleHAiOjI1MjQ2MDgwMDB9.sig";
+
+    /* DEBUG: the null claim is dumped as json-c's "null" representation (pre-fix:
+     * SIGSEGV scrubbing the static literal) and the audience check fails closed. */
+    reset_captured_syslog_ring();
+    g_captured_syslog_calls = 0;
+    assert_int_equal(verify_token_metadata(null_aud_jwt, &cfg, pamh), -1);
+    assert_true(captured_syslog_contains("JWT claim 'iss': \"https://sts.windows.net/tenant/\""));
+    assert_true(captured_syslog_contains("JWT claim 'aud': null"));
+    assert_true(captured_syslog_contains("JWT claim 'exp': 2524608000"));
+
+    assert_int_equal(pam_end(pamh, PAM_SUCCESS), PAM_SUCCESS);
+}
+
+/**
  * @brief Unit test verifying the fail-closed iss/aud policy when verify_jwt_claims
  *        is enabled without a configured issuer or audience.
  *
@@ -1538,7 +1606,7 @@ static void test_http_request_proxy_routing(void **state) {
  *
  * The weak curl_easy_perform override feeds the fake body through the module's
  * captured write callback, so the cap's accept/reject behavior is exercised
- * without a network. A body of exactly 256 KiB is captured in full (realloc
+ * without a network. A body of exactly 256 KiB is captured in full (buffer
  * growth up to the cap); one byte over is rejected and nothing is captured —
  * under real libcurl that short write aborts the transfer (CURLE_WRITE_ERROR),
  * so http_request() would report a transport failure.
@@ -1573,6 +1641,55 @@ static void test_http_request_response_size_cap(void **state) {
     (void)http_request("GET", "https://auth.example/token", NULL, NULL, NULL, 1000L, &resp, LOGLEVEL_NONE, NULL);
     assert_null(resp.body);
     assert_int_equal((int)resp.size, 0);
+    free_http_response(&resp);
+
+    free(body);
+    g_fake_curl_body = NULL;
+}
+
+/**
+ * @brief Regression test: a response delivered in many chunks (the growth path).
+ *
+ * The default fake delivery exercises only the first allocation (growth from
+ * a NULL buffer); a real transfer delivers in many write_callback()
+ * invocations, each growing — and moving — the response buffer. This drives
+ * ~60 KiB through 4 KiB chunks (15 invocations, 14 growth moves) and asserts
+ * byte-exact assembly across every move, pinning the wipe-safe growth
+ * helper's copy semantics (secure_grow_buffer, src/config.c) under the plain
+ * and sanitizer runs alike.
+ *
+ * @param[in,out] state CMocka test state context (unused).
+ */
+static void test_http_request_chunked_response_growth(void **state) {
+    (void)state;
+    reset_fake_curl_transport();
+
+    /* Deterministic pattern: byte i is 'a' + (i % 26). */
+    const size_t total = 60 * 1024;
+    char *body = malloc(total + 1);
+    assert_non_null(body);
+    for (size_t i = 0; i < total; i++) {
+        body[i] = (char)('a' + (int)(i % 26));
+    }
+    body[total] = '\0';
+
+    http_response_t resp;
+    memset(&resp, 0, sizeof(resp));
+
+    g_fake_curl_body = body;
+    g_fake_write_chunk_size = 4096;
+    int rc = http_request("GET", "https://auth.example/userinfo", NULL, NULL, NULL, 1000L, &resp, LOGLEVEL_NONE, NULL);
+    assert_int_equal(rc, 0);
+    assert_non_null(resp.body);
+    assert_int_equal((int)resp.size, (int)total);
+    /* Byte-exact across every growth move: the chunk boundaries and both ends. */
+    assert_int_equal(resp.body[0], 'a');
+    for (size_t i = 0; i + 4096 <= total; i += 4096) {
+        assert_int_equal(resp.body[i], (char)('a' + (int)(i % 26)));
+        assert_int_equal(resp.body[i + 4095], (char)('a' + (int)((i + 4095) % 26)));
+    }
+    assert_int_equal(resp.body[total - 1], (char)('a' + (int)((total - 1) % 26)));
+    assert_int_equal(resp.body[total], '\0');
     free_http_response(&resp);
 
     free(body);
@@ -1674,6 +1791,61 @@ static void test_pam_oauth_log_escapes_untrusted_bytes(void **state) {
     assert_int_equal(g_captured_syslog_calls, 2);
     assert_string_equal(g_captured_syslog_line, "claim 'bad\\nuser\\rx\\tv\\x01\\x7F\\xFF'");
     assert_int_equal(g_captured_syslog_priority, LOG_ERR);
+
+    assert_int_equal(pam_end(pamh, PAM_SUCCESS), PAM_SUCCESS);
+}
+
+/**
+ * @brief Pins the unrecognized/invalid module-argument warning pass in
+ *        pam_sm_authenticate() via the weak pam_syslog() capture.
+ *
+ * The v1.0.0 argument-effect pass (src/pam_module.c) names each unrecognized
+ * argument and each invalid `loglevel=` value at error priority and then
+ * ignores it — a bad argument never fails the authentication. The pass
+ * re-derives its classification from the same strncmp/parse_loglevel logic
+ * as the first (effect-applying) walk, so this test also guards against a
+ * future refactor desynchronizing the two passes. Every scenario carries a
+ * valid `config=/nonexistent` argument so the subsequent config load fails
+ * deterministically on any host (fail-closed PAM_SERVICE_ERR) without ever
+ * touching /etc. The suppression surface is pinned too: the pass is governed
+ * by the directive-line level (a valid `loglevel=none` argument silences
+ * it — the config-file level is not loaded yet at that point and cannot).
+ *
+ * @param[in,out] state CMocka test state context (unused).
+ */
+static void test_pam_sm_authenticate_warns_on_unrecognized_module_args(void **state) {
+    (void)state;
+    static struct pam_conv test_pam_conv = {test_pam_noop_conv, NULL};
+    pam_handle_t *pamh = NULL;
+    assert_int_equal(pam_start("pam_oidc_device_test", "probeuser", &test_pam_conv, &pamh), PAM_SUCCESS);
+    assert_non_null(pamh);
+
+    /* Mis-typed key, invalid loglevel value, bare unrecognized token: each is
+     * named at LOG_ERR; the attempt then fails closed on the missing config
+     * path (PAM_SERVICE_ERR) — the warnings never block the login. */
+    reset_captured_syslog_ring();
+    const char *argv_bad[] = {"config=/nonexistent", "confgi=/nonexistent", "loglevel=bogus", "debug"};
+    assert_int_equal(pam_sm_authenticate(pamh, 0, 4, argv_bad), PAM_SERVICE_ERR);
+    assert_int_equal(g_captured_syslog_priority, LOG_ERR);
+    assert_true(captured_syslog_contains("Module argument 'confgi' is not recognized and was ignored"));
+    assert_true(captured_syslog_contains("Module argument 'loglevel=' has an invalid value and was ignored"));
+    assert_true(captured_syslog_contains("Module argument at position 4 is not recognized and was ignored"));
+
+    /* A valid `loglevel=none` argument suppresses the warning pass (the
+     * directive-line level governs it); the mis-typed argument stays silent. */
+    reset_captured_syslog_ring();
+    const char *argv_quiet[] = {"config=/nonexistent", "loglevel=none", "confgi=/nonexistent"};
+    assert_int_equal(pam_sm_authenticate(pamh, 0, 3, argv_quiet), PAM_SERVICE_ERR);
+    assert_false(captured_syslog_contains("is not recognized and was ignored"));
+    assert_false(captured_syslog_contains("has an invalid value and was ignored"));
+
+    /* Control: recognized arguments only — no warning lines at all, and the
+     * attempt still fails closed on the nonexistent config path. */
+    reset_captured_syslog_ring();
+    const char *argv_ok[] = {"config=/nonexistent", "loglevel=info"};
+    assert_int_equal(pam_sm_authenticate(pamh, 0, 2, argv_ok), PAM_SERVICE_ERR);
+    assert_false(captured_syslog_contains("is not recognized and was ignored"));
+    assert_false(captured_syslog_contains("has an invalid value and was ignored"));
 
     assert_int_equal(pam_end(pamh, PAM_SUCCESS), PAM_SUCCESS);
 }
@@ -2102,7 +2274,7 @@ static void test_poll_loop_malformed_pending_definitive_abort(void **state) {
         assert_int_equal(g_fake_perform_count, 1);
 
         if (postfields) {
-            secure_memzero(postfields, strlen(postfields));
+            secure_memzero(postfields, strlen(postfields) + 1);
             free(postfields);
         }
         secure_zero_json_tree(tok_json);
@@ -2175,7 +2347,36 @@ static void test_request_device_authorization_parses_provider_response(void **st
 
     /* Teardown mirrors pam_sm_authenticate()'s cleanup discipline. */
     if (postfields) {
-        secure_memzero(postfields, strlen(postfields));
+        secure_memzero(postfields, strlen(postfields) + 1);
+        free(postfields);
+    }
+    secure_zero_json_tree(dev_json);
+    if (dev_json) {
+        json_object_put(dev_json);
+    }
+    free_http_response(&resp);
+
+    /* Second scenario: a provider advertising an interval below the RFC 8628
+     * 5 s minimum is clamped UP to MIN_POLL_INTERVAL (the mirror of the
+     * downward clamp asserted above). expires_in stays below the
+     * max_poll_seconds cap (default 120) so only the interval clamp is
+     * observable here. */
+    g_fake_curl_body = "{\"device_code\":\"DEV123\",\"user_code\":\"ABCD-EFGH\","
+                       "\"verification_uri\":\"https://idp.example.com/verify\","
+                       "\"interval\":1,\"expires_in\":90}";
+    memset(&dev, 0, sizeof(dev));
+    dev_json = NULL;
+    postfields = NULL;
+    memset(&resp, 0, sizeof(resp));
+    assert_int_equal(
+        request_device_authorization(NULL, &cfg, LOGLEVEL_NONE, 0, NULL, curl, &dev, &resp, &dev_json, &postfields),
+        PAM_SUCCESS);
+    assert_int_equal(dev.poll_interval, MIN_POLL_INTERVAL);
+    assert_int_equal(dev.expires_in, 90);
+
+    /* Teardown for the second scenario: same scrub-and-release discipline. */
+    if (postfields) {
+        secure_memzero(postfields, strlen(postfields) + 1);
         free(postfields);
     }
     secure_zero_json_tree(dev_json);
@@ -2184,6 +2385,65 @@ static void test_request_device_authorization_parses_provider_response(void **st
     }
     free_http_response(&resp);
     curl_easy_cleanup(curl);
+}
+
+/**
+ * @brief Unit test pinning the recursion bound of `secure_zero_json_tree()`.
+ *
+ * The scrub recursion is bounded by json-c's parser, not by the function
+ * itself: every tree the module scrubs originates from `json_tokener_parse()`,
+ * whose tokener enforces a fixed nesting-depth limit (`JSON_TOKENER_MAX_DEPTH`
+ * = 32 in current json-c releases). This test pins both halves of that
+ * invariant: a document nested past the limit is rejected at parse time (so a
+ * provider cannot drive the recursion without bound), and a tree nested well
+ * within the limit is scrubbed through every level down to its string leaf.
+ *
+ * @param[in,out] state CMocka test state context (unused).
+ */
+static void test_secure_zero_json_tree_depth_bound(void **state) {
+    (void)state;
+
+    /* Half 1: 64 nesting levels far exceed json-c's tokener depth limit, so
+     * the document is rejected at parse time and never reaches the scrub.
+     * Every snprintf return is bounds-checked (positive, non-truncating)
+     * before it advances the write offset. */
+    char deep[160];
+    size_t off = 0;
+    int w = 0;
+    for (int i = 0; i < 64; i++) {
+        w = snprintf(deep + off, sizeof(deep) - off, "[");
+        assert_true(w > 0 && (size_t)w < sizeof(deep) - off);
+        off += (size_t)w;
+    }
+    w = snprintf(deep + off, sizeof(deep) - off, "1");
+    assert_true(w > 0 && (size_t)w < sizeof(deep) - off);
+    off += (size_t)w;
+    for (int i = 0; i < 64; i++) {
+        w = snprintf(deep + off, sizeof(deep) - off, "]");
+        assert_true(w > 0 && (size_t)w < sizeof(deep) - off);
+        off += (size_t)w;
+    }
+    struct json_object *rejected = json_tokener_parse(deep);
+    assert_null(rejected);
+    if (rejected) {
+        json_object_put(rejected);
+    }
+
+    /* Half 2: a 16-level tree (within the parse limit) is scrubbed all the way
+     * down: the string leaf's buffer is zeroed in place, so the string the
+     * tree still owns reads back empty. */
+    struct json_object *leaf = json_object_new_string("sensitive-leaf-value");
+    assert_non_null(leaf);
+    struct json_object *tree = leaf;
+    for (int i = 0; i < 16; i++) {
+        struct json_object *outer = json_object_new_array();
+        assert_non_null(outer);
+        assert_int_equal(json_object_array_add(outer, tree), 0);
+        tree = outer;
+    }
+    secure_zero_json_tree(tree);
+    assert_true(json_object_get_string(leaf)[0] == '\0');
+    json_object_put(tree);
 }
 
 /**
@@ -2232,7 +2492,7 @@ static void test_poll_loop_immediate_token_success(void **state) {
     secure_memzero(access_token, strlen(access_token));
     free(access_token);
     if (postfields) {
-        secure_memzero(postfields, strlen(postfields));
+        secure_memzero(postfields, strlen(postfields) + 1);
         free(postfields);
     }
     secure_zero_json_tree(tok_json);
@@ -2295,7 +2555,7 @@ static void test_poll_loop_pending_then_deadline_expiry(void **state) {
     assert_int_equal(g_fake_perform_count, 1);
 
     if (postfields) {
-        secure_memzero(postfields, strlen(postfields));
+        secure_memzero(postfields, strlen(postfields) + 1);
         free(postfields);
     }
     secure_zero_json_tree(tok_json);
@@ -2308,10 +2568,10 @@ static void test_poll_loop_pending_then_deadline_expiry(void **state) {
 
 /**
  * @brief Pins the definitive provider-error classifications in the poll loop:
- *        expired_token -> TOKEN_PHASE_EXPIRED, access_denied ->
- *        TOKEN_PHASE_DENIED, and any other provider error (here server_error)
- *        -> TOKEN_PHASE_UNAVAILABLE, each failing with PAM_AUTH_ERR and no
- *        token issued.
+ *        expired_token -> TOKEN_PHASE_EXPIRED, access_denied and Entra ID's
+ *        non-RFC authorization_declined spelling -> TOKEN_PHASE_DENIED, and any
+ *        other provider error (here server_error) -> TOKEN_PHASE_UNAVAILABLE,
+ *        each failing with PAM_AUTH_ERR and no token issued.
  *
  * @param[in,out] state CMocka test state context (unused).
  */
@@ -2321,10 +2581,12 @@ static void test_poll_loop_maps_provider_error_phases(void **state) {
         "{\"error\":\"expired_token\"}",
         "{\"error\":\"access_denied\"}",
         "{\"error\":\"server_error\"}",
+        "{\"error\":\"authorization_declined\"}",
     };
-    static const token_phase_t expected[] = {TOKEN_PHASE_EXPIRED, TOKEN_PHASE_DENIED, TOKEN_PHASE_UNAVAILABLE};
+    static const token_phase_t expected[] = {TOKEN_PHASE_EXPIRED, TOKEN_PHASE_DENIED, TOKEN_PHASE_UNAVAILABLE,
+                                             TOKEN_PHASE_DENIED};
 
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         reset_fake_curl_transport();
         config_t cfg;
         init_config_defaults(&cfg);
@@ -2361,7 +2623,7 @@ static void test_poll_loop_maps_provider_error_phases(void **state) {
         assert_int_equal(g_fake_perform_count, 1);
 
         if (postfields) {
-            secure_memzero(postfields, strlen(postfields));
+            secure_memzero(postfields, strlen(postfields) + 1);
             free(postfields);
         }
         secure_zero_json_tree(tok_json);
@@ -2743,6 +3005,25 @@ static void test_verify_group_membership_lists(void **state) {
     assert_int_equal(verify_group_membership(uinfo, &cfg, NULL), 0);
     json_object_put(uinfo);
 
+    /* Deny precedence is element-order independent (same lists as above, denied
+     * group first): the deny match breaks the scan before the allowed element is
+     * reached, and the refusal stands. */
+    uinfo = json_tokener_parse("{\"groups\":[\"contractors\",\"sysadmins\"]}");
+    assert_non_null(uinfo);
+    assert_int_equal(verify_group_membership(uinfo, &cfg, NULL), 0);
+    json_object_put(uinfo);
+
+    /* Mirror order for the allow-only case: an allowed group is found regardless
+     * of its position (no deny match breaks the scan). */
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.case_sensitive = 1;
+    cfg.loglevel = LOGLEVEL_NONE;
+    strncpy(cfg.allow_groups, "sysadmins", sizeof(cfg.allow_groups) - 1);
+    uinfo = json_tokener_parse("{\"groups\":[\"users\",\"sysadmins\",\"developers\"]}");
+    assert_non_null(uinfo);
+    assert_int_equal(verify_group_membership(uinfo, &cfg, NULL), 1);
+    json_object_put(uinfo);
+
     /* deny-only: user holds no denied group -> allowed. */
     memset(&cfg, 0, sizeof(cfg));
     cfg.case_sensitive = 1;
@@ -2811,6 +3092,13 @@ static void test_verify_group_membership_delimiter(void **state) {
     strncpy(cfg.allow_groups, "urn:m:grp-b", sizeof(cfg.allow_groups) - 1);
     strncpy(cfg.deny_groups, "urn:m:grp-a", sizeof(cfg.deny_groups) - 1);
     uinfo = json_tokener_parse("{\"member_of\":\"urn:m:grp-a;urn:m:grp-b;urn:m:grp-c\"}");
+    assert_non_null(uinfo);
+    assert_int_equal(verify_group_membership(uinfo, &cfg, NULL), 0);
+    json_object_put(uinfo);
+
+    /* Deny precedence is token-order independent (same lists as above, allowed
+     * entry first): the earlier allow match cannot outrank the later denied entry. */
+    uinfo = json_tokener_parse("{\"member_of\":\"urn:m:grp-b;urn:m:grp-a\"}");
     assert_non_null(uinfo);
     assert_int_equal(verify_group_membership(uinfo, &cfg, NULL), 0);
     json_object_put(uinfo);
@@ -3110,6 +3398,51 @@ static void test_verify_userinfo_identity_verbose_claim_dump(void **state) {
 }
 
 /**
+ * @brief Regression test: a JSON null-valued UserInfo claim must not crash the VERBOSE dump.
+ *
+ * json-c represents a JSON null claim value as a NULL object pointer, and
+ * json_object_to_json_string_ext(NULL, ...) returns json-c's static "null"
+ * literal in read-only memory. The VERBOSE claim listing logs that
+ * representation like any other value but must never hand it to
+ * secure_memzero() — before the guard on the claim pointer was added, the
+ * scrub wrote to .rodata and crashed the calling process (SIGSEGV). Null-valued
+ * claims are common IdP output (absent optional attributes serialize as JSON
+ * null, e.g. an unpopulated "email").
+ *
+ * @param[in,out] state CMocka test state context (unused).
+ */
+static void test_verify_userinfo_identity_null_claim_verbose_dump(void **state) {
+    (void)state;
+    static struct pam_conv test_pam_conv = {test_pam_noop_conv, NULL};
+    pam_handle_t *pamh = NULL;
+    assert_int_equal(pam_start("pam_oidc_device_test", "probeuser", &test_pam_conv, &pamh), PAM_SUCCESS);
+    assert_non_null(pamh);
+
+    config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.case_sensitive = 1;
+    cfg.loglevel = LOGLEVEL_VERBOSE;
+    (void)copy_checked(cfg.claim_field, sizeof(cfg.claim_field), "preferred_username");
+    (void)copy_checked(cfg.claim_regex, sizeof(cfg.claim_regex), "^([a-z]+)$");
+    cfg.claim_capture_group = 1;
+
+    /* "email": null — null-valued claims are common IdP output. */
+    struct json_object *uinfo = json_tokener_parse("{\"preferred_username\":\"alice\",\"email\":null}");
+    assert_non_null(uinfo);
+
+    /* VERBOSE: the null claim is dumped as json-c's "null" representation (pre-fix:
+     * SIGSEGV scrubbing the static literal) and the identity check still succeeds. */
+    reset_captured_syslog_ring();
+    g_captured_syslog_calls = 0;
+    assert_int_equal(verify_userinfo_identity(pamh, &cfg, LOGLEVEL_VERBOSE, "alice", uinfo, 123, NULL), PAM_SUCCESS);
+    assert_true(captured_syslog_contains("UserInfo claim 'preferred_username': \"alice\""));
+    assert_true(captured_syslog_contains("UserInfo claim 'email': null"));
+
+    json_object_put(uinfo);
+    assert_int_equal(pam_end(pamh, PAM_SUCCESS), PAM_SUCCESS);
+}
+
+/**
  * @brief Initializes a config_t with the same defaults load_config() applies before parsing.
  *
  * parse_config_file() only writes keys present in the stream, so tests that assert on
@@ -3195,7 +3528,11 @@ static int test_pam_capture_conv(int num_messages, const struct pam_message **me
 }
 
 /**
- * @brief Unit test verifying the three-state `clickable_url` parser (auto/true/false).
+ * @brief Unit test verifying the boolean `clickable_url` parser (true/false).
+ *
+ * The former tri-state `auto` value is gone (it could never activate in a real
+ * login path: client env variables do not reach the PAM environment during
+ * authentication) and is now rejected like any other invalid boolean.
  *
  * @param[in,out] state CMocka test state context (unused).
  */
@@ -3214,26 +3551,6 @@ static void test_parse_config_file_clickable_url_modes(void **state) {
     FILE *f;
 
     init_config_defaults(&cfg); /* clickable_url = 0 (off) */
-
-    snprintf(text, sizeof(text),
-             "%s"
-             "clickable_url = auto\n",
-             prefix);
-    f = open_config_stream(text);
-    assert_non_null(f);
-    assert_int_equal(parse_config_file(f, &cfg, NULL), 0);
-    fclose(f);
-    assert_int_equal(cfg.clickable_url, 2);
-
-    snprintf(text, sizeof(text),
-             "%s"
-             "clickable_url = AUTO\n",
-             prefix);
-    f = open_config_stream(text);
-    assert_non_null(f);
-    assert_int_equal(parse_config_file(f, &cfg, NULL), 0);
-    fclose(f);
-    assert_int_equal(cfg.clickable_url, 2);
 
     snprintf(text, sizeof(text),
              "%s"
@@ -3265,6 +3582,18 @@ static void test_parse_config_file_clickable_url_modes(void **state) {
     fclose(f);
     assert_int_equal(cfg.clickable_url, 0);
 
+    /* The removed tri-state "auto" value is rejected like any invalid boolean;
+     * the parse fails closed and the member keeps its prior value. */
+    snprintf(text, sizeof(text),
+             "%s"
+             "clickable_url = auto\n",
+             prefix);
+    f = open_config_stream(text);
+    assert_non_null(f);
+    assert_int_equal(parse_config_file(f, &cfg, NULL), -1);
+    fclose(f);
+    assert_int_equal(cfg.clickable_url, 0); /* rejected value leaves the member untouched */
+
     snprintf(text, sizeof(text),
              "%s"
              "clickable_url = sometimes\n",
@@ -3277,16 +3606,17 @@ static void test_parse_config_file_clickable_url_modes(void **state) {
 }
 
 /**
- * @brief Unit test verifying `[prompt] clickable_url = auto` resolves OSC 8 rendering
- *        from the PAM session environment at prompt time.
+ * @brief Unit test verifying `[prompt] clickable_url` rendering (true/false).
  *
- * Positive identifications (TERM_PROGRAM allow-list; VTE_VERSION >= 5800) render the OSC 8
- * decoration; known-negative or unknown terminals keep the plain URL with no control
- * bytes; explicit true/false overrides beat the environment in both directions.
+ * The off default and explicit false render the plain URL with no control
+ * bytes; explicit true wraps the verification URL(s) in well-formed OSC 8
+ * sequences. (The former `auto` mode — environment-based terminal detection —
+ * is gone: no real login path exposes terminal-identifying variables in the
+ * PAM environment during authentication.)
  *
  * @param[in,out] state CMocka test state context (unused).
  */
-static void test_present_signin_prompt_clickable_url_auto(void **state) {
+static void test_present_signin_prompt_clickable_url_rendering(void **state) {
     (void)state;
     static struct pam_conv capture_conv = {test_pam_capture_conv, NULL};
     pam_handle_t *pamh = NULL;
@@ -3303,70 +3633,26 @@ static void test_present_signin_prompt_clickable_url_auto(void **state) {
 
     assert_int_equal(pam_start("pam_oidc_device_test", "probeuser", &capture_conv, &pamh), PAM_SUCCESS);
     assert_non_null(pamh);
-    /* Make the outcome independent of the host environment. */
-    (void)pam_putenv(pamh, "TERM_PROGRAM");
-    (void)pam_putenv(pamh, "VTE_VERSION");
 
-    /* The off default stays plain even on a positively identified terminal. */
-    assert_int_equal(pam_putenv(pamh, "TERM_PROGRAM=iTerm.app"), 0);
-    g_captured_text_info_len = 0;
-    assert_int_equal(present_signin_prompt(pamh, &cfg, LOGLEVEL_NONE, &dev), PAM_SUCCESS);
-    assert_null(strchr(g_captured_text_info, '\x1b'));
-
-    /* Opt into auto: positive TERM_PROGRAM identification -> OSC 8 decoration. */
-    cfg.clickable_url = 2;
-    g_captured_text_info_len = 0;
-    assert_int_equal(present_signin_prompt(pamh, &cfg, LOGLEVEL_NONE, &dev), PAM_SUCCESS);
-    assert_true(strstr(g_captured_text_info, "\x1b]8;;https://auth.edu/dev?c=1\x07") != NULL);
-
-    /* Known-negative terminal (macOS Terminal.app) -> plain URL, no control bytes. */
-    assert_int_equal(pam_putenv(pamh, "TERM_PROGRAM=Apple_Terminal"), 0);
+    /* The off default renders the plain URL, no control bytes. */
     g_captured_text_info_len = 0;
     assert_int_equal(present_signin_prompt(pamh, &cfg, LOGLEVEL_NONE, &dev), PAM_SUCCESS);
     assert_null(strchr(g_captured_text_info, '\x1b'));
     assert_true(strstr(g_captured_text_info, "https://auth.edu/dev?c=1") != NULL);
 
-    /* VTE terminals: >= 0.58 (5800) decorates, older stays plain; the boundary is pinned
-     * on both sides (5800 decorates, 5799 stays plain). */
-    assert_int_equal(pam_putenv(pamh, "TERM_PROGRAM"), 0);
-    assert_int_equal(pam_putenv(pamh, "VTE_VERSION=6800"), 0);
-    g_captured_text_info_len = 0;
-    assert_int_equal(present_signin_prompt(pamh, &cfg, LOGLEVEL_NONE, &dev), PAM_SUCCESS);
-    assert_true(strstr(g_captured_text_info, "\x1b]8;;https://auth.edu/dev?c=1\x07") != NULL);
-
-    assert_int_equal(pam_putenv(pamh, "VTE_VERSION=5800"), 0);
-    g_captured_text_info_len = 0;
-    assert_int_equal(present_signin_prompt(pamh, &cfg, LOGLEVEL_NONE, &dev), PAM_SUCCESS);
-    assert_true(strstr(g_captured_text_info, "\x1b]8;;https://auth.edu/dev?c=1\x07") != NULL);
-
-    assert_int_equal(pam_putenv(pamh, "VTE_VERSION=5799"), 0);
-    g_captured_text_info_len = 0;
-    assert_int_equal(present_signin_prompt(pamh, &cfg, LOGLEVEL_NONE, &dev), PAM_SUCCESS);
-    assert_null(strchr(g_captured_text_info, '\x1b'));
-
-    assert_int_equal(pam_putenv(pamh, "VTE_VERSION=5400"), 0);
-    g_captured_text_info_len = 0;
-    assert_int_equal(present_signin_prompt(pamh, &cfg, LOGLEVEL_NONE, &dev), PAM_SUCCESS);
-    assert_null(strchr(g_captured_text_info, '\x1b'));
-
-    /* Nothing identified -> plain (the safe direction). */
-    assert_int_equal(pam_putenv(pamh, "VTE_VERSION"), 0);
-    g_captured_text_info_len = 0;
-    assert_int_equal(present_signin_prompt(pamh, &cfg, LOGLEVEL_NONE, &dev), PAM_SUCCESS);
-    assert_null(strchr(g_captured_text_info, '\x1b'));
-
-    /* Explicit true beats a known-negative terminal; explicit false beats a known one. */
-    assert_int_equal(pam_putenv(pamh, "TERM_PROGRAM=Apple_Terminal"), 0);
+    /* Explicit true wraps both verification URLs in well-formed OSC 8 sequences. */
     cfg.clickable_url = 1;
     g_captured_text_info_len = 0;
     assert_int_equal(present_signin_prompt(pamh, &cfg, LOGLEVEL_NONE, &dev), PAM_SUCCESS);
     assert_true(strstr(g_captured_text_info, "\x1b]8;;https://auth.edu/dev?c=1\x07") != NULL);
+    assert_true(strstr(g_captured_text_info, "\x1b]8;;https://auth.edu/dev\x07") != NULL);
 
-    assert_int_equal(pam_putenv(pamh, "TERM_PROGRAM=iTerm.app"), 0);
+    /* Explicit false renders plain again. */
     cfg.clickable_url = 0;
     g_captured_text_info_len = 0;
     assert_int_equal(present_signin_prompt(pamh, &cfg, LOGLEVEL_NONE, &dev), PAM_SUCCESS);
     assert_null(strchr(g_captured_text_info, '\x1b'));
+    assert_true(strstr(g_captured_text_info, "https://auth.edu/dev?c=1") != NULL);
 
     assert_int_equal(pam_end(pamh, PAM_SUCCESS), PAM_SUCCESS);
 }
@@ -3690,6 +3976,67 @@ static void test_parse_config_file_unknown_section(void **state) {
     assert_non_null(f);
     assert_int_equal(parse_config_file(f, &cfg, NULL), -1);
     fclose(f);
+}
+
+/**
+ * @brief Pins that config-parse reject diagnostics never carry config values.
+ *
+ * A key=value entry placed before the first section header is the classic
+ * forgotten-header mistake, and its value side may hold a secret
+ * (client_secret) — the reject log must name only the key (extracted the
+ * same way the normal parse path extracts it) and the line number. A bare
+ * separator-less line has no key to name, and a key=value line wrapped in
+ * brackets is not a section header: in the former case only the line number
+ * may be logged, and in the latter the unknown-section diagnostic must stop
+ * at the '=' so the value side cannot reach syslog either. Drives
+ * parse_config_file() with a live PAM handle so the weak pam_syslog()
+ * capture records exactly what would reach syslog.
+ *
+ * @param[in,out] state CMocka test state context (unused).
+ */
+static void test_parse_config_file_reject_logs_carry_no_values(void **state) {
+    (void)state;
+    static struct pam_conv test_pam_conv = {test_pam_noop_conv, NULL};
+    pam_handle_t *pamh = NULL;
+    assert_int_equal(pam_start("pam_oidc_device_test", "probeuser", &test_pam_conv, &pamh), PAM_SUCCESS);
+    assert_non_null(pamh);
+    config_t cfg;
+
+    /* Secret-bearing key=value line before the first section header: only the
+     * key and the line number reach syslog. */
+    reset_captured_syslog_ring();
+    init_config_defaults(&cfg);
+    FILE *f = open_config_stream("client_secret = probe-secret-value\n[oauth]\n");
+    assert_non_null(f);
+    assert_int_equal(parse_config_file(f, &cfg, pamh), -1);
+    fclose(f);
+    assert_int_equal(g_captured_syslog_priority, LOG_ERR);
+    assert_true(captured_syslog_contains("Key 'client_secret' found before any section header at line 1"));
+    assert_false(captured_syslog_contains("probe-secret-value"));
+
+    /* Bare misplaced value (no '=' at all): no key exists, so only the line
+     * number is logged. */
+    reset_captured_syslog_ring();
+    init_config_defaults(&cfg);
+    f = open_config_stream("probe-bare-secret\n[oauth]\n");
+    assert_non_null(f);
+    assert_int_equal(parse_config_file(f, &cfg, pamh), -1);
+    fclose(f);
+    assert_true(captured_syslog_contains("Configuration entry found before any section header at line 1"));
+    assert_false(captured_syslog_contains("probe-bare-secret"));
+
+    /* A key=value line wrapped in brackets is an unknown section, not a
+     * header: the diagnostic stops at the '=' so the value cannot leak. */
+    reset_captured_syslog_ring();
+    init_config_defaults(&cfg);
+    f = open_config_stream("[client_secret = probe-bracketed-value]\n");
+    assert_non_null(f);
+    assert_int_equal(parse_config_file(f, &cfg, pamh), -1);
+    fclose(f);
+    assert_true(captured_syslog_contains("Unknown section [client_secret] at line 1"));
+    assert_false(captured_syslog_contains("probe-bracketed-value"));
+
+    assert_int_equal(pam_end(pamh, PAM_SUCCESS), PAM_SUCCESS);
 }
 
 /**
@@ -4834,6 +5181,7 @@ int main(void) {
         cmocka_unit_test(test_jwt_expired_token),
         cmocka_unit_test(test_jwt_mismatch_claims),
         cmocka_unit_test(test_jwt_claim_dump_debug_and_above),
+        cmocka_unit_test(test_jwt_claim_dump_null_claim),
         cmocka_unit_test(test_jwt_unconfigured_binding_fail_closed),
         cmocka_unit_test(test_jwt_audience_array),
         cmocka_unit_test(test_jwt_audience_comma_bearing_value),
@@ -4849,10 +5197,12 @@ int main(void) {
         cmocka_unit_test(test_http_request_enforces_tls_options),
         cmocka_unit_test(test_http_request_proxy_routing),
         cmocka_unit_test(test_http_request_response_size_cap),
+        cmocka_unit_test(test_http_request_chunked_response_growth),
         cmocka_unit_test(test_http_request_scrubs_bearer_header_nodes),
         cmocka_unit_test(test_http_request_bearer_header_truncation),
         cmocka_unit_test(test_pam_oauth_log_line_dropped_marker),
         cmocka_unit_test(test_pam_oauth_log_escapes_untrusted_bytes),
+        cmocka_unit_test(test_pam_sm_authenticate_warns_on_unrecognized_module_args),
         cmocka_unit_test(test_pkce_code_verifier),
         cmocka_unit_test(test_pkce_s256_challenge),
         cmocka_unit_test(test_verify_user_access),
@@ -4861,6 +5211,7 @@ int main(void) {
         cmocka_unit_test(test_verify_group_membership_deny_only_fail_closed),
         cmocka_unit_test(test_verify_group_membership_verbose_claim_log),
         cmocka_unit_test(test_verify_userinfo_identity_verbose_claim_dump),
+        cmocka_unit_test(test_verify_userinfo_identity_null_claim_verbose_dump),
         cmocka_unit_test(test_verify_group_membership_delimiter),
         cmocka_unit_test(test_parse_config_file_minimal_valid),
         cmocka_unit_test(test_parse_config_file_claim_regex_required),
@@ -4870,6 +5221,7 @@ int main(void) {
         cmocka_unit_test(test_parse_config_file_duplicate_key),
         cmocka_unit_test(test_parse_config_file_key_before_section),
         cmocka_unit_test(test_parse_config_file_unknown_section),
+        cmocka_unit_test(test_parse_config_file_reject_logs_carry_no_values),
         cmocka_unit_test(test_parse_config_file_overlong_line),
         cmocka_unit_test(test_parse_config_file_long_access_list),
         cmocka_unit_test(test_parse_config_file_invalid_url),
@@ -4900,6 +5252,7 @@ int main(void) {
         cmocka_unit_test(test_poll_request_budget_whole_second_zero),
         cmocka_unit_test(test_form_field_append_overflow_guard),
         cmocka_unit_test(test_request_device_authorization_parses_provider_response),
+        cmocka_unit_test(test_secure_zero_json_tree_depth_bound),
         cmocka_unit_test(test_poll_loop_immediate_token_success),
         cmocka_unit_test(test_poll_loop_pending_then_deadline_expiry),
         cmocka_unit_test(test_poll_loop_maps_provider_error_phases),
@@ -4911,7 +5264,7 @@ int main(void) {
         cmocka_unit_test(test_qr_render_golden_utf8),
         cmocka_unit_test(test_qr_scan_roundtrip),
         cmocka_unit_test(test_parse_config_file_clickable_url_modes),
-        cmocka_unit_test(test_present_signin_prompt_clickable_url_auto),
+        cmocka_unit_test(test_present_signin_prompt_clickable_url_rendering),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);

@@ -23,6 +23,7 @@
 
 #include <openssl/evp.h>
 #include <openssl/rand.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -63,7 +64,7 @@ static int base64url_encode_nopad(const unsigned char *data, size_t len, char *o
         return -1;
     }
 
-    size_t o = 0;
+    size_t out_pos = 0;
     for (size_t i = 0; i < len; i += 3) {
         uint32_t acc = (uint32_t)data[i] << 16;
         if (i + 1 < len) {
@@ -72,16 +73,16 @@ static int base64url_encode_nopad(const unsigned char *data, size_t len, char *o
         if (i + 2 < len) {
             acc |= (uint32_t)data[i + 2];
         }
-        out[o++] = B64URL_ALPHABET[(acc >> 18) & 0x3F];
-        out[o++] = B64URL_ALPHABET[(acc >> 12) & 0x3F];
+        out[out_pos++] = B64URL_ALPHABET[(acc >> 18) & 0x3F];
+        out[out_pos++] = B64URL_ALPHABET[(acc >> 12) & 0x3F];
         if (i + 1 < len) {
-            out[o++] = B64URL_ALPHABET[(acc >> 6) & 0x3F];
+            out[out_pos++] = B64URL_ALPHABET[(acc >> 6) & 0x3F];
         }
         if (i + 2 < len) {
-            out[o++] = B64URL_ALPHABET[acc & 0x3F];
+            out[out_pos++] = B64URL_ALPHABET[acc & 0x3F];
         }
     }
-    out[o] = '\0';
+    out[out_pos] = '\0';
     return 0;
 }
 
@@ -113,7 +114,7 @@ int pkce_generate_code_verifier(char *out, size_t out_len) {
     if (RAND_bytes(raw, sizeof(raw)) != 1) {
         return -1;
     }
-    int rc = base64url_encode_nopad(raw, sizeof(raw), out, out_len);
+    const int rc = base64url_encode_nopad(raw, sizeof(raw), out, out_len);
     secure_memzero(raw, sizeof(raw));
     return rc;
 }
@@ -142,9 +143,9 @@ int pkce_compute_s256_challenge(const char *verifier, char *out, size_t out_len)
     if (!ctx) {
         return -1;
     }
-    int ok = EVP_DigestInit_ex(ctx, EVP_sha256(), NULL) == 1 &&
-             EVP_DigestUpdate(ctx, verifier, strlen(verifier)) == 1 &&
-             EVP_DigestFinal_ex(ctx, digest, &digest_len) == 1;
+    const bool ok = EVP_DigestInit_ex(ctx, EVP_sha256(), NULL) == 1 &&
+                    EVP_DigestUpdate(ctx, verifier, strlen(verifier)) == 1 &&
+                    EVP_DigestFinal_ex(ctx, digest, &digest_len) == 1;
     EVP_MD_CTX_free(ctx);
     if (!ok) {
         return -1;
