@@ -26,7 +26,9 @@
   * [7. PKCE Device-Flow Binding (RFC 7636)](#7-pkce-device-flow-binding-rfc-7636)
   * [8. Device-Code Phishing — Residual Risk & Hardening](#8-device-code-phishing--residual-risk--hardening)
   * [9. Provider Rate-Limit Exhaustion — Operational Hardening](#9-provider-rate-limit-exhaustion--operational-hardening)
+  * [10. Harvest-Now-Decrypt-Later (Quantum) Assessment](#10-harvest-now-decrypt-later-quantum-assessment)
 * [Out-of-Scope Security Assumptions](#out-of-scope-security-assumptions)
+* [Reassessment Record](#reassessment-record)
 * [Related Documents](#related-documents)
 
 ---
@@ -96,7 +98,7 @@ module).
 | **High** | Process Memory Leak | Access tokens, client secrets, or sensitive identity claims persist in heap memory after authentication. | Volatile memory zeroing of buffers and deep recursive scrubbing of JSON object trees before deallocation. | `secure_memzero()`, `secure_zero_json_tree()`, `free_http_response()` |
 | **High** | Policy Bypass via Local Mapping | Authenticated IdP identity maps to an unauthorized local system account name. | POSIX extended regex claim matching with strict capture groups, case sensitivity controls, and local allow/deny list checks. | `verify_claim()`, `verify_user_access()` |
 | **Medium** | Privilege Escalation via Group Claims | IdP user lacking required operational roles gains host machine access. | Evaluation of UserInfo group/role claims against strict allow and deny group lists (deny list takes precedence). | `verify_group_membership()` |
-| **Medium** | Config File Manipulation | Low-privileged local user tampers with `/etc/pam_oidc_device.conf` or uses symlink traversal to alter auth logic. | Secure file descriptor opening (`O_NOFOLLOW`, `O_CLOEXEC`), strict file ownership checks (`uid 0`, `gid 0`), and permission validation (`0600`/`0640`). | `load_config()` |
+| **Medium** | Config File Manipulation | Low-privileged local user tampers with `/etc/pam_oidc_device.conf` or uses symlink traversal to alter auth logic. | Secure file descriptor opening (`O_NOFOLLOW`, `O_CLOEXEC`), strict file ownership checks (`uid 0`, plus `gid 0` for the group-readable `0640` form), and permission validation (`0600`/`0640`). | `load_config()` |
 | **Medium** | Token Replay / Token Spoofing | Stale, expired, or wrong-audience access tokens are accepted by the PAM module. | Authoritative IdP enforcement when the token is presented to the `userinfo_endpoint`, complemented by a fail-closed `token_type = Bearer` check, opt-in local claims inspection (`exp`, `nbf`, `iss`, `aud`), and a JWT-sub ↔ UserInfo-sub consistency check. | `verify_token_metadata()`, `jwt_extract_claim_string()` |
 | **High** | Device-Code Phishing (Social Engineering) | An attacker who already has a terminal session on the host initiates the device flow *themselves* and persuades a victim to approve it; the identity check passes because the identity really is the victim's, and PKCE offers no protection because the attacker holds the flow's `code_verifier`. | **Residual risk — cannot be closed in-module** (the sign-in prompt reaches the attacker, not the approver). Mitigated only by operator controls: one descriptive OAuth client per host, source-network limits, second factor on the approval session, user vigilance. See §8. | operator policy; full analysis in §8 |
 | **Medium** | Device Code Interception / Replay | An attacker who *intercepts or recovers* a live `device_code` (log leakage, network compromise, shoulder-surfing) attempts to complete the token exchange instead of the legitimate flow. | Optional PKCE (RFC 7636) S256 binding: a fresh per-attempt CSPRNG `code_verifier` ties the token exchange to the flow's *initiator*, so a stolen `device_code` alone cannot obtain tokens when enabled. **Scope boundary:** this does not stop device-code phishing, where the attacker *is* the initiator (§8). | `pkce_generate_code_verifier()`, `pkce_compute_s256_challenge()`, `use_pkce`; see §7 |
@@ -123,7 +125,7 @@ PAM modules run within the address space of privileged host daemons. Sensitive s
 
 * **Volatile Memory Scrubbing**: The module uses `secure_memzero()`, which accesses memory through a `volatile unsigned char *` pointer to prevent optimizing compilers from removing zero-fill operations (Dead Code Elimination).
 * **Recursive JSON Tree Scrubbing**: `secure_zero_json_tree()` recursively traverses parsed `json-c` object structures (strings, arrays, and sub-objects) and overwrites internal string bytes with zeroes before calling `json_object_put()`.
-* **Lifecycle Cleanup**: Client secrets, OAuth device codes, access tokens, form POST fields, HTTP response buffers, and template buffers are scrubbed immediately after use during module teardown.
+* **Lifecycle Cleanup**: Client secrets, OAuth device codes, access tokens, form POST fields, HTTP response buffers, and template buffers are scrubbed immediately after use during module teardown. This guarantee covers the module's own buffers only: libcurl (including its duplicate of the Authorization header list, which the public cURL API cannot securely zero), OpenSSL (TLS plaintext record buffers), the json-c parser's internal scratch, and, at `loglevel = verbose`, the libc syslog pipeline that carries claim values all keep their own internal copies and release them without wiping, so secret material can persist in freed library memory for the lifetime of the host process.
 * **Zero Disk Footprint**: OAuth device codes, tokens, and response bodies are never written to disk or to swap files; provider secret material lives only in process memory for the lifetime of the authentication attempt.
 
 ### 3. File System & Configuration Permissions Hardening
@@ -187,7 +189,7 @@ When local JWT verification is enabled (`verify_jwt_claims = true`), `verify_tok
 * **Subject Consistency (token-substitution defense)**: The access token's `sub` claim is cross-checked against the `sub` returned by the UserInfo endpoint (`pam_sm_authenticate()` Step 7b). The UserInfo exchange is the module's only authoritative token validity/signature check, and on multi-audience IdPs a token minted for a different client could otherwise authorize the wrong subject. A missing `sub` on either side is skipped (logged; providers differ); a present-but-mismatched or malformed `sub` fails closed.
 
 > [!WARNING]
-> **Disabled by default**: the subject-consistency check runs **only when `verify_jwt_claims = true`**, which is **off by default** (like the rest of the local JWT inspection above). In a default configuration the module's only token-validity gate is the UserInfo exchange itself, and a token substituted for the one the device flow returned would go undetected. This is the module's one meaningful token-substitution defense, so enable `verify_jwt_claims` (with `issuer` and `audience` configured — both are required when the flag is set) wherever token substitution is a realistic threat.
+> **Disabled by default**: the subject-consistency check runs **only when `verify_jwt_claims = true`**, which is **off by default** (like the rest of the local JWT inspection above). In a default configuration the module's only token-validity gate is the UserInfo exchange itself, and a token substituted for the one the device flow returned would go undetected. This is the module's one meaningful token-substitution defense, so enable `verify_jwt_claims` (with `issuer` and `audience` configured — both are required when the flag is set) wherever token substitution is a realistic threat **and the provider issues three-part JWT access tokens**: an opaque access token fails the pre-flight before the UserInfo call, locking out every login.
 
 > [!NOTE]
 > **Cryptographic Boundary**:
@@ -279,6 +281,27 @@ LoginGraceTime 120
 
 Verify the effective values with `sudo sshd -T | grep -Ei 'maxstartups|persourcepenalties|maxauthtries|logingracetime'`. The device-code request itself is cheap and disposable (unused codes simply expire), so the operational risk is exhausting the client's rate limit, not user data. Monitor the syslog for device-endpoint errors and the provider's audit console for rate-limit events on this OAuth client.
 
+### 10. Harvest-Now-Decrypt-Later (Quantum) Assessment
+
+The device code and user code are short-lived. The module uses the access
+token for one login and scrubs its local copy, but the provider sets its
+lifetime. The optional `client_secret` is stored in the protected config
+and remains usable until rotated or revoked. The module does not cache
+tokens on disk, but recorded TLS traffic may contain the client secret or
+UserInfo claims. Expiration limits replay; it does not protect the long-term
+confidentiality of recorded personal data or an unrotated secret.
+
+Transport confidentiality is inherited entirely from the system
+libcurl/OpenSSL stack (TLS 1.2+ with the distribution's cipher suite);
+post-quantum key agreement arrives through distribution updates with **no
+module change required**. The module implements no cryptographic primitives of
+its own — the only custom codec is Base64URL *decoding* for claims inspection
+(RFC 4648 §5), an encoding transform, not a secret-protecting primitive.
+
+**Revisit trigger:** reassess if client-secret rotation or retention changes,
+if providers return claims requiring longer confidentiality, or if the module
+starts caching tokens or persisting identity data.
+
 ---
 
 ## Out-of-Scope Security Assumptions
@@ -289,6 +312,22 @@ The following factors fall outside the module's operational scope and must be ma
 2. **Terminal Emulator Integrity**: The safety of the remote user's client terminal software when processing standard printable ASCII characters.
 3. **PAM Stack Configuration**: Proper positioning of `pam_oidc_device.so` within system PAM files (e.g., `/etc/pam.d/sshd`) to ensure pre-login checks and environment initializations execute correctly. Refer to the [Getting Started guide](getting-started.md) for recommended stack positioning.
 4. **Approver Vigilance & Provider Approval Pages**: The security of the user's own browser device, and the amount of client context (client name, source IP) the IdP chooses to show on its approval page. The module controls neither; device-code phishing (§8) is mitigated by these out-of-module factors — per-host OAuth client naming, source-network limits, and user awareness.
+
+---
+
+## Reassessment Record
+
+This threat model is a living document: "frozen" must not become "abandoned"
+(the same principle enforced for the vendored code by the drift audit). Append
+a dated entry below whenever the trust boundaries, threat matrix, or mitigation
+posture change materially, and review the model at least annually or before
+any move toward production deployment.
+
+| Date | Trigger / review | Outcome |
+|---|---|---|
+| 2026-12-15 | 1.0.0 stable-interface release (module arguments, configuration keys, and return codes documented as public interface; the unreleased 0.3.8 cycle folded into the 1.0.0 section) | README pre-release notice removed; developer-SDLC status line updated to "released at 1.0.0". **Formal third-party security review: still pending** — recorded as an open post-1.0.0 item here rather than framed as a pre-release condition. |
+| 2026-12-08 | Comprehensive code review + OWASP-style risk discussion (`CODE_RISK_DISCUSSION.md`, A01–A10:2025) | Findings triaged and resolved or explicitly accepted; supply-chain gaps closed (Dependabot, monthly Trivy image scan, EOL table). **Formal third-party security review: still pending** — the README pre-release warning remains accurate. |
+| 2026-11-08 | Vendored `qrcodegen` provenance pin + upstream drift audit introduced | Supply-chain control added; re-vendoring procedure recorded in `third_party/qrcodegen/AUTHORS`. Threat matrix unchanged. |
 
 ---
 

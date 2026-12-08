@@ -84,7 +84,8 @@ macOS-only checks that *do* work.
   user authorization.
 - Run `rm -rf` on any path outside `build/` or `rpmbuild/`.
 - Disable TLS/certificate validation, or weaken the config-file safety checks
-  (`O_NOFOLLOW | O_CLOEXEC`, regular-file + `root:root` + `0600`/`0640`).
+  (`O_NOFOLLOW | O_CLOEXEC`, regular-file + root-owned + `0600`/`0640`, root
+  group required for `0640`).
 - Use banned C APIs: `strcpy`, `sprintf`, `strcat`, VLAs, unchecked `malloc`/`realloc`, or
   `getenv()` to source secrets.
 - Hand-edit `third_party/` (the vendored `qrcodegen` encoder is provenance-pinned) or the

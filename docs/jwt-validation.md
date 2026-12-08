@@ -4,6 +4,9 @@ Local JWT claim inspection is an optional defense-in-depth security feature conf
 
 When enabled (`verify_jwt_claims = true`), the module parses Base64URL-encoded access token payloads locally to validate expiration (`exp`), not-before (`nbf`), issuer (`iss`), and audience (`aud`) claims *before* querying downstream endpoints.
 
+> [!TIP]
+> **Recommended wherever token substitution is a realistic threat — provided the provider issues JWT access tokens.** `verify_jwt_claims` is **off by default**. Confirm first that the provider returns **three-part JWT access tokens** (not opaque access tokens, and not merely JWT ID tokens): the pre-flight requires a decodable JWT payload and rejects an opaque token *before* UserInfo is contacted — locking out every login (troubleshooting: `Invalid token structure`). With both `issuer` and `audience` configured (required together), enabling it turns on the local `exp`/`nbf`/`iss`/`aud` pre-flight **and** the JWT-`sub` vs UserInfo-`sub` consistency check, the module's one meaningful token-substitution defense. It stays claims-only: cryptographic signature enforcement remains at the provider's UserInfo endpoint (see [Important Security Clarification](#important-security-clarification) below).
+
 ## Table of Contents
 
 * [Important Security Clarification](#important-security-clarification)
@@ -134,7 +137,7 @@ Per RFC 7519 §2, `exp` and `nbf` claims are **NumericDate** values (seconds sin
 
 If local JWT validation fails:
 
-1. Enable debug-level logging by setting `loglevel = debug` (or `verbose`) in `/etc/pam_oidc_device.conf`.
+1. Enable debug-level logging by setting `loglevel = debug` (or `verbose`) in `/etc/pam_oidc_device.conf`. `debug` is sufficient for the claim lines below; `verbose` additionally writes **every UserInfo claim value — personal data — to the system log**, so enable it only while troubleshooting and exclude its output from central log collection (see [getting-started §7](getting-started.md#7-logging--auditing)).
 2. Inspect syslog output:
    ```bash
    sudo journalctl -f -u sshd | grep pam_oidc_device

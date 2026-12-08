@@ -15,7 +15,7 @@ for vulnerability vectors and defensive-coding gaps across these domains:
    wrap-around or truncation.
 2. **POSIX & system hardening** — validate fd/race defenses in `load_config`: strict
    `O_NOFOLLOW` + `O_CLOEXEC`, root-ownership assertion (`uid == 0`), and `0600`/`0640`
-   permission enforcement.
+   permission enforcement (`0640` additionally requires `gid == 0`).
 3. **Terminal safety & injection** — verify all provider-supplied data (URLs, user codes, prompt
    templates, QR block chars) is sanitized before display
    (`is_safe_terminal_string`, `is_safe_rendered_prompt`).

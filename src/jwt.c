@@ -18,11 +18,13 @@
  */
 
 #include "../include/pam_oidc_device.h"
+#include "device_flow.h"
 #include <ctype.h>
 #include <math.h>
 #include <openssl/bio.h>
 #include <openssl/buffer.h>
 #include <openssl/evp.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -70,7 +72,7 @@ static char *base64url_decode(const char *input, size_t *out_len) {
         return NULL;
     }
 
-    size_t padded_len = (in_len + 3) / 4 * 4;
+    const size_t padded_len = (in_len + 3) / 4 * 4;
 
     /* Base64 encodes six bits per character, so a legal stream's total padding
      * (the existing trailing '=' plus whatever the 4-character group alignment
@@ -79,7 +81,7 @@ static char *base64url_decode(const char *input, size_t *out_len) {
      * is not valid Base64: OpenSSL's lenient BIO_f_base64 would nevertheless
      * "decode" it into short binary garbage, so reject up front instead of
      * relying on the JSON parse layer to catch it. */
-    size_t total_pad = (in_len - pad_start) + (padded_len - in_len);
+    const size_t total_pad = (in_len - pad_start) + (padded_len - in_len);
     if (total_pad > 2) {
         return NULL;
     }
@@ -111,7 +113,7 @@ static char *base64url_decode(const char *input, size_t *out_len) {
         if (b64) {
             BIO_free(b64);
         }
-        secure_memzero(buf, padded_len);
+        secure_memzero(buf, padded_len + 1);
         free(buf);
         return NULL;
     }
@@ -122,14 +124,14 @@ static char *base64url_decode(const char *input, size_t *out_len) {
     char *out = calloc(1, padded_len + 1);
     if (!out) {
         BIO_free_all(bio);
-        secure_memzero(buf, padded_len);
+        secure_memzero(buf, padded_len + 1);
         free(buf);
         return NULL;
     }
 
-    int decoded = BIO_read(bio, out, (int)padded_len);
+    const int decoded = BIO_read(bio, out, (int)padded_len);
     BIO_free_all(bio);
-    secure_memzero(buf, padded_len);
+    secure_memzero(buf, padded_len + 1);
     free(buf);
 
     if (decoded <= 0) {
@@ -245,7 +247,7 @@ int verify_token_metadata(const char *jwt_str, const config_t *cfg, pam_handle_t
     }
 
     /* Step 2: Extract and Base64URL decode JWT Payload (Segment 2) */
-    size_t payload_b64_len = (size_t)(dot2 - (dot1 + 1));
+    const size_t payload_b64_len = (size_t)(dot2 - (dot1 + 1));
     if (payload_b64_len == 0) {
         pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR, "JWT payload segment is empty");
         return -1;
@@ -281,8 +283,8 @@ int verify_token_metadata(const char *jwt_str, const config_t *cfg, pam_handle_t
         return -1;
     }
 
-    time_t now = time(NULL);
-    int leeway = cfg->clock_skew_leeway >= 0 ? cfg->clock_skew_leeway : 60;
+    const time_t now_s = time(NULL);
+    const int leeway_s = cfg->clock_skew_leeway >= 0 ? cfg->clock_skew_leeway : 60;
 
     /* Troubleshooting level: dump the token's iss/aud/exp/nbf claims (when present) so an
      * operator can discover the correct `issuer`/`audience` values when the configured
@@ -292,23 +294,31 @@ int verify_token_metadata(const char *jwt_str, const config_t *cfg, pam_handle_t
      * (none/error/info) the mismatch lines carry lengths only. Because it runs before
      * steps 3-6 it also covers the expired/nbf/missing-claim rejection paths.
      * pam_oauth_log() C-escapes every untrusted byte before syslog. The compact JSON
-     * representation (no pretty-print spacing) is owned by the parsed tree and zeroed
-     * with it. */
-    {
+     * representation is a json-c-owned serialization cache (NOT a tree string leaf, so
+     * secure_zero_json_tree() does not zero it): it is built only when the line will
+     * actually be emitted (pam_oauth_will_log) and is secure_memzero()'d right after. */
+    if (pam_oauth_will_log(pamh, cfg->loglevel, LOGLEVEL_DEBUG)) {
         struct json_object *j_claim = NULL;
         const char *claim_repr = NULL;
         static const char *const dump_claims[] = {"iss", "aud", "exp", "nbf"};
         for (size_t i = 0; i < sizeof(dump_claims) / sizeof(dump_claims[0]); i++) {
             if (json_object_object_get_ex(payload_json, dump_claims[i], &j_claim)) {
                 /* NOSLASHESCAPE: `iss` values are URLs; without it json-c emits `\/`,
-                 * mangling the value an operator would copy into the config. */
+                 * mangling the value an operator would copy into the config. A JSON
+                 * null claim (j_claim == NULL) yields json-c's static "null" literal
+                 * in read-only memory: logged like any other value, never scrubbed. */
                 claim_repr = json_object_to_json_string_ext(j_claim, JSON_C_TO_STRING_NOSLASHESCAPE);
-                if (claim_repr) {
+                if (claim_repr != NULL) {
                     /* Emitted from LOGLEVEL_DEBUG up: iss/aud/exp/nbf are tenant/client/
                      * numeric identifiers, not PII (unlike the UserInfo claim dumps, which
                      * stay VERBOSE-only). */
                     pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_DEBUG, LOG_DEBUG, "JWT claim '%s': %s", dump_claims[i],
                                   claim_repr);
+                    /* j_claim guard: never scrub the static "null" literal a null claim
+                     * yields. */
+                    if (j_claim != NULL) {
+                        secure_memzero((void *)claim_repr, strlen(claim_repr) + 1);
+                    }
                 }
             }
         }
@@ -331,11 +341,11 @@ int verify_token_metadata(const char *jwt_str, const config_t *cfg, pam_handle_t
      */
     struct json_object *j_exp = NULL;
     if (json_object_object_get_ex(payload_json, "exp", &j_exp)) {
-        double exp_val = 0.0;
+        double exp_val_s = 0.0;
         if (json_object_is_type(j_exp, json_type_int)) {
-            exp_val = (double)json_object_get_int64(j_exp);
+            exp_val_s = (double)json_object_get_int64(j_exp);
         } else if (json_object_is_type(j_exp, json_type_double)) {
-            exp_val = json_object_get_double(j_exp);
+            exp_val_s = json_object_get_double(j_exp);
         } else {
             pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR,
                           "Malformed JWT 'exp' claim: expected a NumericDate (numeric) value");
@@ -343,16 +353,17 @@ int verify_token_metadata(const char *jwt_str, const config_t *cfg, pam_handle_t
             json_object_put(payload_json);
             return -1;
         }
-        if (!isfinite(exp_val)) {
+        if (!isfinite(exp_val_s)) {
             pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR,
                           "Token has a non-finite 'exp' claim (NaN or Infinity)");
             secure_zero_json_tree(payload_json);
             json_object_put(payload_json);
             return -1;
         }
-        if ((double)now > exp_val + (double)leeway) {
+        if ((double)now_s > exp_val_s + (double)leeway_s) {
             pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR,
-                          "Token has expired (exp: %.3f, current_time: %ld, leeway: %ds)", exp_val, (long)now, leeway);
+                          "Token has expired (exp: %.3f, current_time: %ld, leeway: %ds)", exp_val_s, (long)now_s,
+                          leeway_s);
             secure_zero_json_tree(payload_json);
             json_object_put(payload_json);
             return -1;
@@ -374,11 +385,11 @@ int verify_token_metadata(const char *jwt_str, const config_t *cfg, pam_handle_t
      */
     struct json_object *j_nbf = NULL;
     if (json_object_object_get_ex(payload_json, "nbf", &j_nbf)) {
-        double nbf_val = 0.0;
+        double nbf_val_s = 0.0;
         if (json_object_is_type(j_nbf, json_type_int)) {
-            nbf_val = (double)json_object_get_int64(j_nbf);
+            nbf_val_s = (double)json_object_get_int64(j_nbf);
         } else if (json_object_is_type(j_nbf, json_type_double)) {
-            nbf_val = json_object_get_double(j_nbf);
+            nbf_val_s = json_object_get_double(j_nbf);
         } else {
             pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR,
                           "Malformed JWT 'nbf' claim: expected a NumericDate (numeric) value");
@@ -386,17 +397,17 @@ int verify_token_metadata(const char *jwt_str, const config_t *cfg, pam_handle_t
             json_object_put(payload_json);
             return -1;
         }
-        if (!isfinite(nbf_val)) {
+        if (!isfinite(nbf_val_s)) {
             pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR,
                           "Token has a non-finite 'nbf' claim (NaN or Infinity)");
             secure_zero_json_tree(payload_json);
             json_object_put(payload_json);
             return -1;
         }
-        if ((double)now < nbf_val - (double)leeway) {
+        if ((double)now_s < nbf_val_s - (double)leeway_s) {
             pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR,
-                          "Token not yet valid (nbf: %.3f, current_time: %ld, leeway: %ds)", nbf_val, (long)now,
-                          leeway);
+                          "Token not yet valid (nbf: %.3f, current_time: %ld, leeway: %ds)", nbf_val_s, (long)now_s,
+                          leeway_s);
             secure_zero_json_tree(payload_json);
             json_object_put(payload_json);
             return -1;
@@ -444,7 +455,7 @@ int verify_token_metadata(const char *jwt_str, const config_t *cfg, pam_handle_t
      * `aud` claim, which may be a JSON string or an array (RFC 7519 §4.1). */
     if (strlen(cfg->audience) > 0) {
         struct json_object *j_aud = NULL;
-        int aud_valid = 0;
+        bool aud_valid = false;
 
         if (json_object_object_get_ex(payload_json, "aud", &j_aud)) {
             char aud_cfg_copy[256];
@@ -461,7 +472,7 @@ int verify_token_metadata(const char *jwt_str, const config_t *cfg, pam_handle_t
                         tail--;
                     }
                     if (aud_value_matches(j_aud, full_aud)) {
-                        aud_valid = 1;
+                        aud_valid = true;
                     }
                 }
 
@@ -481,7 +492,7 @@ int verify_token_metadata(const char *jwt_str, const config_t *cfg, pam_handle_t
                                 end--;
                             }
                             if (aud_value_matches(j_aud, expected_aud)) {
-                                aud_valid = 1;
+                                aud_valid = true;
                             }
                         }
                         expected_aud = strtok_r(NULL, ",", &saveptr);
@@ -501,9 +512,16 @@ int verify_token_metadata(const char *jwt_str, const config_t *cfg, pam_handle_t
             if (j_aud != NULL) {
                 if (json_object_is_type(j_aud, json_type_string)) {
                     aud_received_len = strlen(json_object_get_string(j_aud));
-                } else {
+                } else if (pam_oauth_will_log(pamh, cfg->loglevel, LOGLEVEL_ERROR)) {
+                    /* Serialize only when the mismatch line will actually be emitted:
+                     * the compact-JSON representation is a json-c-owned serialization
+                     * cache that the tree scrub does not cover, so it is scrubbed
+                     * immediately after its length is taken. */
                     const char *aud_repr = json_object_to_json_string_ext(j_aud, JSON_C_TO_STRING_NOSLASHESCAPE);
-                    aud_received_len = (aud_repr != NULL) ? strlen(aud_repr) : 0;
+                    if (aud_repr != NULL) {
+                        aud_received_len = strlen(aud_repr);
+                        secure_memzero((void *)aud_repr, aud_received_len + 1);
+                    }
                 }
             }
             pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR,
@@ -572,7 +590,7 @@ int jwt_extract_claim_string(const char *token, const char *claim_name, char *ou
     }
 
     /* Step 2: Extract and Base64URL decode the payload segment. */
-    size_t payload_b64_len = (size_t)(dot2 - (dot1 + 1));
+    const size_t payload_b64_len = (size_t)(dot2 - (dot1 + 1));
     if (payload_b64_len == 0) {
         return -1;
     }

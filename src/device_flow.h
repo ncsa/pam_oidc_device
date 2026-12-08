@@ -1,11 +1,13 @@
 /*
- * Internal device-flow contract shared by src/pam_module.c, src/message.c,
- * src/identity.c and tests/test_suite.c.
+ * Internal device-flow contract shared by src/config.c, src/http.c,
+ * src/pam_module.c, src/message.c, src/identity.c, src/jwt.c and
+ * tests/test_suite.c.
  *
  * NOT part of the public API: include/pam_oidc_device.h intentionally does not
  * expose the per-attempt device-authorization session state, the terminal
  * prompt/user-notice symbols, or the test-exported helpers declared here. Keep
- * this header in sync with src/pam_module.c, src/message.c and src/identity.c only.
+ * this header in sync with src/config.c, src/http.c, src/pam_module.c,
+ * src/message.c, src/identity.c and src/jwt.c only.
  */
 #ifndef PAM_OIDC_DEVICE_FLOW_H
 #define PAM_OIDC_DEVICE_FLOW_H
@@ -46,7 +48,9 @@ typedef struct {
  */
 typedef enum {
     TOKEN_PHASE_EXPIRED = 0, /* Poll deadline reached, or the provider reported expired_token. */
-    TOKEN_PHASE_DENIED,      /* The provider reported access_denied (sign-in not approved). */
+    TOKEN_PHASE_DENIED,      /* The provider reported access_denied (the RFC 8628
+                                 spelling) or authorization_declined (Entra ID) —
+                                 sign-in not approved. */
     TOKEN_PHASE_UNAVAILABLE  /* Everything else: network failure, malformed/oversized token,
                                  unexpected status, allocation error. */
 } token_phase_t;
@@ -67,6 +71,12 @@ typedef enum {
  * through the fake cURL transport and the injected clock; src/pam_module.c
  * remains their only production caller.
  */
+
+/** Wipe-safe heap-buffer growth (see src/config.c): allocates the new block,
+ *  copies the old contents, scrubs the old block, and frees it — a moving
+ *  growth step never releases the old bytes unwiped. realloc-compatible
+ *  failure semantics: NULL leaves the old buffer untouched. */
+void *secure_grow_buffer(void *old, size_t old_len, size_t new_len);
 
 /** RFC 8628 s3.5 `slow_down` poll-interval adjustment (see src/pam_module.c). */
 int poll_interval_after_slow_down(int interval);
@@ -118,6 +128,13 @@ int poll_for_access_token(pam_handle_t *pamh, const config_t *cfg, loglevel_t lo
 
 /** Best-effort PAM_TEXT_INFO delivery of a plain-text failure notice (see src/message.c). */
 void notify_user_failure(pam_handle_t *pamh, const char *msg);
+
+/** Emission gate for pam_oauth_log() (see src/http.c): 1 when a call with these arguments
+ *  would emit — pamh live, level not LOGLEVEL_NONE, configured level >= msg_level. Call
+ *  sites that build log arguments from provider data (e.g. json_object_to_json_string_ext()
+ *  serializations) gate that work on this predicate so the (PII-bearing) serialization is
+ *  built only when the line will actually be emitted. */
+int pam_oauth_will_log(const pam_handle_t *pamh, loglevel_t cfg_level, loglevel_t msg_level);
 
 /** Render + present the sign-in prompt (steps 4/4b/4c); returns a PAM status (see src/message.c). */
 int present_signin_prompt(pam_handle_t *pamh, const config_t *cfg, loglevel_t loglevel, const device_auth_t *dev);

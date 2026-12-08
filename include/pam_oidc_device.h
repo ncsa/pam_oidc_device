@@ -193,26 +193,23 @@ typedef struct {
                                               *  flag, the `{expiry}` token in any template expands to the
                                               *  compact duration ("45s", "15m", "1h 5m") or to an empty string
                                               *  when the window is unknown. */
-    int clickable_url;                       /**< Three-state OSC 8 (xterm / ITU T.411) terminal-hyperlink
-                                              *  decoration for the built-in default template: 1 always wraps
-                                              *  each verification URL in a well-formed OSC 8 sequence,
-                                              *  2 auto-resolves at prompt time from the PAM
-                                              *  session environment (`present_signin_prompt()`): links render
-                                              *  only when the presenting terminal is positively identified as
-                                              *  OSC 8-capable — `TERM_PROGRAM` in {iTerm.app, WezTerm, kitty,
-                                              *  Alacritty, foot, WindowsTerminal} or `VTE_VERSION` >= 0.58 — and
-                                              *  unknown terminals get the plain URL rendering (safe direction;
-                                              *  over SSH this stays plain unless sshd `AcceptEnv` forwards the
-                                              *  variables), and 0 (default) never does — the decoration is
-                                              *  opt-in. The URL is ALWAYS also present as plain, selectable
-                                              *  text (the hyperlink's visible label is the URL itself), so no
-                                              *  terminal or screen reader depends on the link decoration.
-                                              *  Affects only the built-in
-                                              *  default template — a custom `init_message` is rendered as
-                                              *  given. The rendered-prompt safety check tolerates only
-                                              *  structurally well-formed sequences whose URI passes
-                                              *  `is_valid_https_url()`; anything else fails the prompt
-                                              *  closed. */
+    int clickable_url;                       /**< OSC 8 (xterm / ITU T.411) terminal-hyperlink
+                                              *  decoration for the built-in default template: 1
+                                              *  wraps each verification URL in a well-formed
+                                              *  OSC 8 sequence — enable only where every client
+                                              *  terminal is known to implement OSC 8 (macOS
+                                              *  Terminal.app and xterm do not) — and 0 (default)
+                                              *  never does — the decoration is opt-in. The URL
+                                              *  is ALWAYS also present as plain, selectable text
+                                              *  (the hyperlink's visible label is the URL
+                                              *  itself), so no terminal or screen reader depends
+                                              *  on the link decoration. Affects only the built-in
+                                              *  default template — a custom `init_message` is
+                                              *  rendered as given. The rendered-prompt safety
+                                              *  check tolerates only structurally well-formed
+                                              *  sequences whose URI passes
+                                              *  `is_valid_https_url()`; anything else fails the
+                                              *  prompt closed. */
     int case_sensitive;                      /**< Flag: 1 for case-sensitive username comparison, 0 otherwise. */
     loglevel_t loglevel; /**< Configured syslog verbosity level (none, error, info, debug, verbose). */
     char issuer[512];    /**< Expected token issuer claim (iss). */
@@ -256,7 +253,11 @@ typedef struct {
     char group_claim_delimiter[2]; /**< Single printable ASCII character used to split a string-typed group claim
                                     *  value into individual group/role entries (default `','`). JSON-array claims are
                                     *  unaffected (each element is one group). Example: an IdP that emits a single
-                                    *  semicolon-joined string (`"grp-a;grp-b"`) is configured with `';'`. */
+                                    *  semicolon-joined string (`"grp-a;grp-b"`) is configured with `';'`. A wrong
+                                    *  delimiter is undetectable — a string containing none of it reads as one group
+                                    *  entry — which silently disables a deny-only policy (the entry matches no deny
+                                    *  group, so access is granted) while an allow list fails closed. Verify the
+                                    *  delimiter against a real provider payload when `deny_groups` is in use. */
     int use_pkce;                  /**< Three-state PKCE gate: 0 (default) off; 1 always extend the RFC 8628 device
                                     *  flow with RFC 7636 PKCE (fresh CSPRNG `code_verifier` per attempt, its `S256`
                                     *  `code_challenge` sent to the device authorization endpoint, the verifier
@@ -615,14 +616,14 @@ int pkce_compute_s256_challenge(const char *verifier, char *out, size_t out_len)
  *
  * Evaluates configured template tokens ({url}, {url_complete}, {code}, {expiry}) and
  * newline escape sequences. The {expiry} token carries the human-readable device-code approval
- * window (the provider's `expires_in`, clamped by `max_poll_seconds`; e.g. "15 minutes"), or
+ * window (the provider's `expires_in`, clamped by `max_poll_seconds`; compact units, e.g.
+ * "45s", "15m", "1h 5m"), or
  * expands to an empty string when the window is unknown. The prompt deliberately carries no
  * host identification: in a device-code phishing attack (docs/threat-model.md §8) the prompt
  * reaches the party that *ran ssh* (the attacker), while the approving user only ever sees the
  * identity provider's approval page — so machine context must live in the registered OAuth
- * client name shown on that approval page, not in this prompt. When `clickable_url` is on —
- * directly, or via `present_signin_prompt()` resolving the default "auto" mode from the
- * session environment — the built-in default template additionally embeds each verification
+ * client name shown on that approval page, not in this prompt. When `clickable_url` is on, the
+ * built-in default template additionally embeds each verification
  * URL in a well-formed OSC 8
  * terminal-hyperlink sequence (the link URI is the URL itself, so the URL stays plain,
  * selectable text in every terminal). The fully rendered result is validated line-by-line for

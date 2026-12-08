@@ -1,0 +1,20 @@
+{
+  "SchemaVersion": 2,
+  "ArtifactName": "debian:13",
+  "Results": [
+    {
+      "Target": "debian:13 (debian 13.2)",
+      "Class": "os-pkgs",
+      "Type": "debian",
+      "Vulnerabilities": [
+        {
+          "VulnerabilityID": "CVE-2026-0001",
+          "PkgName": "libssl3",
+          "InstalledVersion": "3.0.11",
+          "FixedVersion": "3.0.12-1",
+          "Severity": "HIGH"
+        }
+      ]
+    }
+  ]
+}

@@ -12,7 +12,9 @@
 #     directory Debian/Ubuntu libpam searches at runtime (the same
 #     architecture-aware path the in-repo e2e sandbox uses);
 #   * /etc/pam_oidc_device.conf ships as a 0600 conffile so dpkg preserves
-#     local operator configuration across upgrades.
+#     local operator configuration across upgrades;
+#   * the environment-specific SPDX SBOM (generated from the built module's
+#     resolved libraries) ships under /usr/share/doc, alongside the RPM's.
 #
 # Must run on a Debian/Ubuntu host with the build dependencies plus
 # dpkg-dev (dpkg-deb / dpkg-shlibdeps / dpkg-architecture):
@@ -36,6 +38,14 @@ DESCRIPTION="$3"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+
+# Packaging must not depend on the caller's umask: under a permissive umask
+# (e.g. 0000, as observed via `docker exec` on some container hosts) the staged
+# DEBIAN/ control directory is created mode 0777 and dpkg-deb rejects the
+# package ("control directory has bad permissions 777 (must be >=0755 and
+# <=0775)"). 022 is what CI runners and packaging tooling expect; every
+# installed file mode below is set explicitly with install -m anyway.
+umask 022
 
 # --- tooling -------------------------------------------------------------
 for tool in dpkg-deb dpkg-shlibdeps dpkg-architecture dpkg make tar gzip python3; do
@@ -76,6 +86,16 @@ install -m 0644 LICENSE README.md CHANGELOG.md SECURITY.md THIRD_PARTY_NOTICES.m
 # package; the full license text also lives in the encoder file headers.
 install -m 0644 third_party/qrcodegen/AUTHORS \
   "${STAGE}/usr/share/doc/${DEBNAME}/third_party/AUTHORS"
+# Embed the environment-specific SBOM (SPDX 2.3) in the package: generated
+# from the built module's resolved libraries (ldd + this distro's package
+# database), so every built .deb is self-describing about the runtime library
+# versions it linked against. Same generator and mode the CI `make sbom` step
+# uses; the generator re-validates the packaging spec's Requires: set and
+# fails on drift.
+make sbom
+SBOM_FILE="$(find build -maxdepth 1 -name '*.spdx.json' | head -1)"
+[ -n "$SBOM_FILE" ] || { echo "make deb: SBOM generation produced no build/*.spdx.json" >&2; exit 1; }
+install -m 0644 "$SBOM_FILE" "${STAGE}/usr/share/doc/${DEBNAME}/SBOM.spdx.json"
 
 # dpkg must know the config file so upgrades preserve the local copy.
 echo "/etc/${NAME}.conf" > "${STAGE}/DEBIAN/conffiles"
@@ -101,7 +121,11 @@ echo "/etc/${NAME}.conf" > "${STAGE}/DEBIAN/conffiles"
 # whatever shlibs fields come out into a single Depends: line for the
 # control file, and keep stderr so a real failure is diagnosable.
 FAKESRC="$(mktemp -d)"
-trap 'rm -rf "$FAKESRC"' EXIT
+# ERRF is created further below; the trap also removes it so an interrupted
+# run (the EXIT trap fires on SIGINT/SIGTERM too) cannot leak the diagnostics
+# file. The ":-" default keeps the expansion defined under `set -u` if the
+# script exits before ERRF is assigned.
+trap 'rm -rf "$FAKESRC"; rm -f "${ERRF:-}"' EXIT
 mkdir -p "$FAKESRC/debian"
 printf 'Source: %s\nBuild-Depends: dpkg-dev\n' "$NAME" > "$FAKESRC/debian/control"
 install -d -m 0755 "${FAKESRC}${PAM_DIR}"

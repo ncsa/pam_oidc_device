@@ -34,6 +34,24 @@
 #       that handle (json-c retains private heap copies of each parsed
 #       string that json_object_put() releases with a plain free()).
 #       Documented non-sensitive trees may be listed in JSON_PII_ALLOWLIST.
+#   S4  Every capture of a json_object_to_json_string_ext() result must be
+#       paired with a same-file secure_memzero()/explicit_bzero() scrub of
+#       that captured variable: the serialization is a json-c-owned heap
+#       cache buffer (NOT a tree string leaf, so S3's tree scrub does not
+#       cover it) that json_object_put() later releases with a plain
+#       free(), leaving the (potentially PII-bearing) serialized bytes in
+#       the process heap. Call sites should additionally gate the
+#       serialization on pam_oauth_will_log() so the copy is built only
+#       when the line will actually be emitted; that part is not
+#       mechanically checkable.
+#   S5  Heap-buffer growth must go through secure_grow_buffer() (allocate,
+#       copy, scrub the old block, free): a direct realloc call may MOVE the
+#       buffer, and the allocator then releases the old block unwiped —
+#       leaving whatever the buffer held so far (response bodies with device
+#       codes/access tokens/UserInfo claims, form fields carrying the client
+#       secret/device code/PKCE verifier, passwd records) in freed heap
+#       memory for the lifetime of the host process. The realloc call form
+#       must not appear anywhere in src/.
 #
 # Known limitations (this is a lexical inspection, not a data-flow
 # analysis):
@@ -44,6 +62,18 @@
 #   * S3 matches `json_object_put(handle)`, `json_object_put(*handle)` and
 #     `json_object_put(&handle)`; releases through other expressions (array
 #     indexing, temporaries) remain out of scope.
+#   * S4 matches a single-line `identifier = json_object_to_json_string_ext(`
+#     capture. Two capture forms are NOT matched (check gaps — the security
+#     audit pass (`.agents/context.md` §10.1) must check them manually):
+#     assignments that span lines between the `=` and the call, and RHS-cast
+#     captures (`x = (const char *)json_object_to_json_string_ext(...)` — the
+#     cast sits between the `=` and the callee). Struct-field captures
+#     (`ctx->repr = ...`) ARE matched, by the field name alone (`repr`) — and
+#     can then never satisfy the scrub check, since no
+#     `secure_memzero(repr, ...)` form matches a scrub of `ctx->repr`. That is
+#     a fail-closed false positive by construction: write such captures in the
+#     plain-identifier form (a local that the struct field is copied through)
+#     so the gate can verify the scrub.
 #
 set -uo pipefail
 
@@ -98,7 +128,7 @@ done
 # If a file memsets a sensitive anchor, it must also secure-scrub that same
 # anchor somewhere in the same file. `.{0,1}` after the open paren permits
 # the address-of form (memset(&dev, ...)).
-S2_ANCHORS='postfields token_postfields access_token client_secret code_verifier code_challenge device_code payload_b64 payload_json_str auth_hdr resp->body dev cfg prompt_buf jwt_sub'
+S2_ANCHORS='postfields token_postfields access_token client_secret code_verifier code_challenge device_code payload_b64 payload_json_str auth_hdr resp->body dev cfg prompt_buf qr_buf qrdata temp jwt_sub'
 
 note "S2: plain memset() only tolerated alongside a secure scrub"
 for f in src/*.c; do
@@ -128,6 +158,40 @@ for f in src/*.c; do
       err "$f: json_object_put(${h}) without a same-file secure_zero_json_tree(${h}) scrub"
     fi
   done
+done
+
+# --- S4: json-c serializations scrubbed after use --------------------------------
+# json_object_to_json_string_ext() materializes a json-c-owned heap copy of the
+# serialized content — a per-object cache buffer that json_object_put() releases
+# with a plain free(), outside secure_zero_json_tree()'s leaf scrub. Every
+# captured result must therefore be secure-scrubbed after its last use.
+note "S4: json_object_to_json_string_ext() results scrubbed after use"
+for f in src/*.c; do
+  ser_vars=$(grep -oE '[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=[[:space:]]*json_object_to_json_string_ext\(' "$f" |
+    sed -E 's/[[:space:]]*=.*//' | sort -u)
+  [ -z "$ser_vars" ] && continue
+  for v in $ser_vars; do
+    if ! grep -qE "${SCRUB_RE}(\(void \*\))?${v}," "$f"; then
+      err "$f: json_object_to_json_string_ext() result '${v}' has no same-file secure_memzero()/explicit_bzero() scrub"
+    fi
+  done
+done
+
+# --- S5: no direct realloc() growth in src/ -------------------------------------
+# realloc may MOVE the buffer: the allocator then frees the OLD block without
+# wiping it, so a partial copy of whatever the buffer held so far (response
+# bodies with device codes/access tokens/UserInfo claims, form fields carrying
+# the client secret/device code/PKCE verifier, passwd records) stays in freed
+# heap memory for the lifetime of the host process. Growth therefore goes
+# through secure_grow_buffer() (src/config.c: allocate, copy, scrub the old
+# block, free). Enforced as a blanket ban on the realloc call form in src/ —
+# the call form (not the bare word), so prose comments may still discuss
+# realloc behavior.
+note "S5: no direct realloc() growth in src/ (use secure_grow_buffer())"
+for f in src/*.c; do
+  if grep -nE '(^|[^A-Za-z0-9_])realloc[[:space:]]*\(' "$f" >/dev/null; then
+    err "$f: direct realloc() call — heap growth must use secure_grow_buffer() (allocate, copy, scrub, free) so a moved block is never released unwiped"
+  fi
 done
 
 # --- Summary ------------------------------------------------------------------

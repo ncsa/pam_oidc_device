@@ -182,10 +182,12 @@ for you):
 | Code | Constant | Typical module cause |
 | --- | --- | --- |
 | 0 | `PAM_SUCCESS` | Device flow completed; claim mapped to PAM user |
-| 3 | `PAM_SERVICE_ERR` | Config missing / not `0600`–`0640` root:root / invalid key — **fails closed** |
+| 3 | `PAM_SERVICE_ERR` | Config missing / not a root-owned `0600` (or `0640` with root group) regular file / invalid key — **fails closed** |
+| 4 | `PAM_SYSTEM_ERR` | Internal clock failure (monotonic-clock read or timed sleep) — kernel-level and extremely rare; check syslog |
+| 5 | `PAM_BUF_ERR` | Internal allocation or buffer-capacity failure (request-body build, device-code/token copy, cURL handle init); check syslog |
 | 6 | `PAM_PERM_DENIED` | uid-0 account (`root` or alias) denied, system-UID-range account denied, `deny_users`/`deny_groups` match, group policy unsatisfied |
 | 7 | `PAM_AUTH_ERR` | Claim does not match PAM user, provider denied the code, polling deadline expired, JWT claims check failed |
-| 9 | `PAM_AUTHINFO_UNAVAIL` | UserInfo endpoint unreachable / non-200 |
+| 9 | `PAM_AUTHINFO_UNAVAIL` | Device-authorization **or** UserInfo endpoint unreachable / non-200 — the provider or network is unavailable, not a user rejection |
 | 10 | `PAM_USER_UNKNOWN` | PAM could not resolve the user at all |
 | 26 | `PAM_ABORT` | User cancelled (Ctrl-C) mid-flow |
 | 28 | `PAM_MODULE_UNKNOWN` | `pam_oidc_device.so` not found in the PAM module dir |
@@ -253,7 +255,10 @@ Checklist:
 - [ ] Pin the endpoints; verify each is HTTPS and reachable from the hosts
       that will run the module.
 - [ ] Set `issuer` to the provider's exact `iss` and `audience` to the
-      audience your tokens carry; enable `verify_jwt_claims = true`.
+      audience your tokens carry; enable `verify_jwt_claims = true` (the
+      provider must return three-part JWT access tokens — an opaque access
+      token fails the pre-flight before the UserInfo call; see the
+      [JWT validation guide](jwt-validation.md)'s troubleshooting).
 - [ ] Map the claim: pick `claim_field` (e.g., `preferred_username` or `sub`)
       and write `claim_regex` — it is *required* (there is no default; config
       loading fails without it) — so only *your* accounts can map to local
@@ -265,7 +270,9 @@ Checklist:
       allowed group.
 - [ ] Observe one full login at `loglevel = debug`, then re-run at `verbose`
       if anything is off (verbose includes full HTTP transport metrics —
-      keep PII out of shared logs).
+      keep PII out of shared logs; `verbose` writes every claim value,
+      i.e. personal data, to syslog, so disable it when done and do not
+      forward its output to central logging while it is on).
 - [ ] Confirm the provider's `expires_in` interplay: your local
       `max_poll_seconds` (range 10–3600, default 120) caps the wait
       regardless of the provider's code lifetime.
@@ -279,9 +286,11 @@ Run on a **staging host that mirrors production** (same distro, PAM version,
 
 **Configuration & filesystem**
 
-- [ ] `ls -l /etc/pam_oidc_device.conf` shows `root:root`, mode `0600` (or
-      `0640` with `root` group). Anything else fails closed — verify that
-      is actually what happens (checklist item 5 in §3.3).
+- [ ] `ls -l /etc/pam_oidc_device.conf` shows a root owner, mode `0600` (or
+      `0640` with `root` group); the §3 setup produces `root:root` `0600`.
+      A non-root owner, any other mode, or `0640` without the `root` group
+      fails closed — verify that is actually what happens (checklist item 5
+      in §3.3).
 - [ ] No provider secrets beyond `client_secret` in the file; no
       world/group read.
 - [ ] All endpoint URLs are `https://` (the module refuses anything else at
