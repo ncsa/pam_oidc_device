@@ -13,9 +13,11 @@ License:           MIT (full license text is in the file headers of qrcodegen.c 
 ## Provenance (pinned version)
 
   qrcodegen.c   vendored from commit 8329a7108fc22be3e1eec0a9f9318978579e3621 (2024-09-01)
-  qrcodegen.h   vendored from commit f3705873ab6cc5e4ff64400d227dba2b5164ce74 (2022-01-08)
-  Pinned:        2026-11-08 (machine-readable pins and local SHA-256 digests:
-                 vendor-provenance.txt)
+  qrcodegen.h   vendored from commit 9a217d443937f60cc56c1458c39a211d7f2d3af5 (2026-11-03)
+  Pinned:        2026-12-08 — the date the pin set was last refreshed; only
+                 qrcodegen.h advanced in that refresh (the qrcodegen.c pin is
+                 unchanged from 2024-09-01). Machine-readable pins and local
+                 SHA-256 digests: vendor-provenance.txt
 
 ## Local deviations from upstream
 

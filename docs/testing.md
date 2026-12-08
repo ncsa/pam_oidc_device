@@ -265,7 +265,9 @@ Checklist:
       allowed group.
 - [ ] Observe one full login at `loglevel = debug`, then re-run at `verbose`
       if anything is off (verbose includes full HTTP transport metrics —
-      keep PII out of shared logs).
+      keep PII out of shared logs; `verbose` writes every claim value,
+      i.e. personal data, to syslog, so disable it when done and do not
+      forward its output to central logging while it is on).
 - [ ] Confirm the provider's `expires_in` interplay: your local
       `max_poll_seconds` (range 10–3600, default 120) caps the wait
       regardless of the provider's code lifetime.

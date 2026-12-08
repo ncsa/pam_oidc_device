@@ -23,11 +23,21 @@ Designed for Linux servers, HPC systems, bastion hosts, research computing
 environments, and other systems that need browser-based authentication without
 running a local web login flow.
 
-## The Device Authorization Grant (RFC 8628)
+## Table of Contents
 
-The **OAuth 2.0 Device Authorization Grant** ([RFC 8628](https://www.rfc-editor.org/rfc/rfc8628)) is the standard authorization flow for **limited-input clients** — systems with no comfortable place to type a username and password. It splits sign-in across two sessions: the limited-input client requests a short, single-use **user code** and a **verification URL**, displays both, and then polls the identity provider; on *another* device — or in a browser on the same machine — the user opens the URL, signs in, and approves the code. No password ever travels through the limited-input client — the only secret it handles is the short, expiring user code. The same pattern powers smart-TV and streaming apps, game consoles, and headless devices.
-
-The full background, and how it maps onto a Linux PAM module, is in the [device-flow guide](docs/device-flow.md).
+* [Use Cases](#use-cases)
+* [Device Flow Is Not MFA By Itself](#device-flow-is-not-mfa-by-itself)
+* [How It Works](#how-it-works)
+* [Key Features](#key-features)
+* [Quickstart](#quickstart)
+* [Beyond SSH: Other PAM Services](#beyond-ssh-other-pam-services)
+* [Logging & Auditing](#logging--auditing)
+* [Documentation](#documentation)
+* [Security & Credential Handling](#security--credential-handling)
+* [Third-Party Components & Licenses](#third-party-components--licenses)
+* [Accessibility](#accessibility)
+* [End-of-Life & Support](#end-of-life--support)
+* [License & Community](#license--community)
 
 ---
 
@@ -43,7 +53,31 @@ The full background, and how it maps onto a Linux PAM module, is in the [device-
 
 ---
 
+## Device Flow Is Not MFA By Itself
+
+This module enforces one thing: that the login was approved **out-of-band** by your identity
+provider through the device flow, plus any claim, group, and role policies you configure. By
+itself it does not require a second factor — a user whose provider sign-in is just a password has
+completed exactly one factor through this module.
+
+That is why this module is normally deployed *as one layer of a larger control*. When your PAM
+stack combines the device-flow sign-in with other PAM modules, or when your identity provider
+enforces a second step (e.g., a phishing-resistant MFA challenge) during the browser sign-in, the
+resulting login *is* multi-factor; the module is the out-of-band step in that combination, not an
+MFA guarantee on its own. See the [Use Cases](#use-cases) above and the
+[Threat Model](docs/threat-model.md) for the deployment guidance.
+
+---
+
 ## How It Works
+
+### The Device Authorization Grant (RFC 8628)
+
+The **OAuth 2.0 Device Authorization Grant** ([RFC 8628](https://www.rfc-editor.org/rfc/rfc8628)) is the standard authorization flow for **limited-input clients** — systems with no comfortable place to type a username and password. It splits sign-in across two sessions: the limited-input client requests a short, single-use **user code** and a **verification URL**, displays both, and then polls the identity provider; on *another* device — or in a browser on the same machine — the user opens the URL, signs in, and approves the code. No password ever travels through the limited-input client — the only secret it handles is the short, expiring user code. The same pattern powers smart-TV and streaming apps, game consoles, and headless devices.
+
+The full background, and how it maps onto a Linux PAM module, is in the [device-flow guide](docs/device-flow.md).
+
+### The Authentication Sequence
 
 The device flow delivers out-of-band sign-in without any client-side software on the login host.
 
@@ -85,50 +119,7 @@ Waiting for approval (expires in 2m).
 Open the sign-in link above in a browser, then press [Enter].
 ```
 
-Details the diagram does not show:
-
-* **Clickable sign-in links (opt-in).** The built-in default prompt can render
-  the verification URL(s) as clickable terminal hyperlinks (OSC 8) via
-  `[prompt] clickable_url`: `auto` only when the presenting terminal positively
-  identifies as OSC 8-capable from the session environment (iTerm2, WezTerm,
-  kitty, Alacritty, foot, Windows Terminal, and VTE-based terminals such as
-  GNOME Terminal — over SSH only when the server forwards the identifying
-  variables), `true` everywhere; the default is `false` (never). macOS
-  Terminal.app and xterm do not implement OSC 8. The URL is always also
-  displayed in full as plain, selectable text (the hyperlink's visible label
-  is the URL itself), so no terminal or screen reader depends on the link
-  decoration.
-* **Enter flushes the prompt.** Open the sign-in link in a browser, then after
-  the sign-in prompt is shown the module waits for you to press **Enter**
-  before polling begins. The keystroke
-  reliably flushes the prompt to OpenSSH keyboard-interactive clients, which
-  otherwise buffer informational text until a prompt triggers a round-trip.
-* **Monotonic-clock polling.** The module polls the token endpoint on a
-  monotonic clock — a stopwatch that only ever counts forward — so its timing
-  stays accurate even if the system's wall-clock time is adjusted (e.g., via
-  NTP or a manual time change).
-* **Fail-closed validation.** Once the provider approves the code, the module
-  validates the returned token and identity claims against the local system
-  user (plus any configured group/role and JWT claim checks) before completing
-  the login — or fails closed, blocking it.
-
 No passwords cross the wire in this flow, and no provider credentials live on the host beyond the `client_id`/`client_secret` in the root-only config file.
-
----
-
-## Device Flow Is Not MFA By Itself
-
-This module enforces one thing: that the login was approved **out-of-band** by your identity
-provider through the device flow, plus any claim, group, and role policies you configure. By
-itself it does not require a second factor — a user whose provider sign-in is just a password has
-completed exactly one factor through this module.
-
-That is why this module is normally deployed *as one layer of a larger control*. When your PAM
-stack combines the device-flow sign-in with other PAM modules, or when your identity provider
-enforces a second step (e.g., a phishing-resistant MFA challenge) during the browser sign-in, the
-resulting login *is* multi-factor; the module is the out-of-band step in that combination, not an
-MFA guarantee on its own. See [Use Cases](#use-cases) and the
-[Threat Model](docs/threat-model.md) for the deployment guidance.
 
 ---
 
@@ -139,15 +130,18 @@ MFA guarantee on its own. See [Use Cases](#use-cases) and the
 * **Flexible Claim Mapping:** Extract local system usernames from OIDC UserInfo claims (`sub`, `preferred_username`, etc.) using POSIX Extended Regular Expressions.
 * **Pre-Flight Access Controls:** Reject unauthorized local accounts *before* contacting the identity provider, limiting identity mapping risks.
 * **Group & Role Authorization:** Restrict access to users belonging to specific provider groups or roles.
-* **Sign-In Confirmation:** The module shows the sign-in URL and code, then waits for a single Enter before polling the token endpoint begins — giving you time to note the URL and code on a secondary device.
+* **Optional Local JWT Claim Inspection:** `verify_jwt_claims` (off by default) adds a pre-flight `exp`/`nbf`/`iss`/`aud` check plus the JWT-`sub` vs UserInfo-`sub` consistency check — recommended wherever token substitution is a realistic threat. It is claims-only by design: cryptographic signature enforcement stays at the provider's UserInfo endpoint ([JWT validation guide](docs/jwt-validation.md)).
+* **Fail-Closed Validation:** Once the provider approves the code, the module validates the returned token and identity claims against the local system user — plus any configured group/role and JWT claim checks — before completing the login; any mismatch or error blocks the login instead of passing it through.
+* **Sign-In Confirmation:** The module shows the sign-in URL and code, then waits for a single Enter before polling the token endpoint begins — giving you time to note the URL and code on a secondary device. The Enter keystroke also reliably flushes the prompt to OpenSSH `keyboard-interactive` clients, which otherwise buffer informational text until a prompt triggers a round-trip.
 * **Security & Memory Hardening:** Zeroes sensitive memory buffers in process RAM (`secure_memzero`), enforces strict root ownership (`0600`/`0640` permissions), and sanitizes terminal output against ANSI escape sequence injection.
+* **Clickable Sign-In Links (Opt-In):** The built-in default prompt can render the verification URL(s) as clickable terminal hyperlinks (OSC 8) via `[prompt] clickable_url = true`; the default is `false`. Enable `true` only where every client terminal is known to implement OSC 8 — macOS Terminal.app and xterm do not. The URL is always also displayed in full as plain, selectable text (the hyperlink's visible label is the URL itself), so no terminal or screen reader depends on the link decoration.
 * **Convenience: Terminal QR Sign-In:** As a usability enhancement, the opt-in `[qr]` section renders the device-flow sign-in URL as a scannable QR code on TTY logins so users can open it with a phone camera. The QR code plays no role in the authentication architecture: it is off by default, authentication never depends on it, and when it is disabled or rendering fails, the plain text prompt is still shown.
 
 ---
 
 ## Quickstart
 
-Deploy `pam_oidc_device` in 4 steps. The complete walkthrough — prerequisites, provider configuration values, `authselect` on Enterprise Linux, and logging — lives in the [Getting Started guide](docs/getting-started.md); to install a prebuilt RPM/DEB instead of compiling, see the [RPM/DEB packaging guide](docs/packaging.md).
+Deploy `pam_oidc_device` in 4 steps. The complete walkthrough — prerequisites, provider configuration values, `authselect` on Enterprise Linux, and logging — lives in the [Getting Started guide](docs/getting-started.md). The project distributes **source only** (no prebuilt binaries); to build and install RPM/DEB packages from source instead of running `make install` directly, see the [RPM/DEB packaging guide](docs/packaging.md).
 
 ### Step 1: Install the Module
 
@@ -165,7 +159,8 @@ sudo make install
 ### Step 2: Configure `/etc/pam_oidc_device.conf`
 
 Create or edit `/etc/pam_oidc_device.conf` (owned by `root:root`, permissions `0600`) with the four
-required provider endpoints and your claim mapping:
+required provider settings (`client_id` plus the device-authorization, token, and userinfo
+endpoints) and your claim mapping:
 
 ```ini
 [oauth]
@@ -223,6 +218,8 @@ auth        include       postlogin
 
 > [!WARNING]
 > **Use `required` (or `requisite`), not `sufficient`.** If `pam_oidc_device.so` fails for any reason — a rejected user code, a claim/identity mismatch, a network/IdP error, or an invalid `/etc/pam_oidc_device.conf` — a device-flow login can't complete, and with `sufficient` that failure does **not** block login: PAM moves on to the next module and can authenticate the user through your fallback method **without ever completing the OIDC flow**. `required` / `requisite` keeps the module fail-closed so a misconfiguration can't silently downgrade authentication. See [Getting Started §5](docs/getting-started.md) for the full discussion, and §6 for keeping the integration across `authselect` profile re-applications on Enterprise Linux.
+>
+> Fail-closed also means availability follows your identity provider: an IdP outage blocks every login that routes through this module. Do not make it — or any single PAM module — your only authentication path; keep an independent break-glass path such as the distribution's default local console stack (see [Getting Started §5](docs/getting-started.md)).
 
 ---
 
@@ -243,6 +240,20 @@ For service-specific stack placement and the `authselect` interaction, see [Gett
 
 ---
 
+## Logging & Auditing
+
+All module authentication events write to `syslog` under facility `LOG_AUTHPRIV` (typically `/var/log/secure` or systemd journal).
+
+To trace live logins and troubleshoot issues:
+
+```bash
+sudo journalctl -f -u sshd | grep pam_oidc_device
+```
+
+To enable detailed tracing temporarily, set `loglevel = debug` or `loglevel = verbose` in the `[runtime]` section of `/etc/pam_oidc_device.conf`. Note that `verbose` additionally writes **every provider claim value — personal data — to the system log**: keep it enabled only while troubleshooting a specific login, and do not forward its output to centralized log collection while it is on (see [Getting Started §7](docs/getting-started.md#7-logging--auditing)).
+
+---
+
 ## Documentation
 
 Pick the guide that matches what you are about to do:
@@ -259,7 +270,9 @@ Pick the guide that matches what you are about to do:
 | **Understand the security model** (threat matrix, injection defense, memory scrubbing, credential handling) | [Security Policy](SECURITY.md), [Threat Model](docs/threat-model.md) |
 | **Review accessibility & compliance posture** (WCAG 2.1 AA, terminal UX) | [Accessibility](docs/accessibility.md) |
 | **Build RPM/DEB packages** | [Building RPM & DEB Packages](docs/packaging.md) |
+| **Review the software bill of materials** (SPDX 2.3 inventory, regenerate with `make sbom-static`) | [SBOM.spdx.json](SBOM.spdx.json) · [packaging guide](docs/packaging.md#software-bill-of-materials-sbom) |
 | **Contribute** (build/test gates, developing on non-Linux hosts) | [Contributing Guide](CONTRIBUTING.md) |
+| **See the full development lifecycle** (intake, review, verification gates, release process, security lifecycle) | [SDLC & Release Process](docs/developer/sdlc.md) |
 
 ---
 
@@ -276,20 +289,6 @@ The full treatment — threat matrix, attack-vector breakdown, trust boundaries,
 memory-scrubbing discipline, user-code format policy, and the
 client-authentication method (`client_secret_post`) — is in the
 [Threat Model & Security Architecture](docs/threat-model.md).
-
----
-
-## Logging & Auditing
-
-All module authentication events write to `syslog` under facility `LOG_AUTHPRIV` (typically `/var/log/secure` or systemd journal).
-
-To trace live logins and troubleshoot issues:
-
-```bash
-sudo journalctl -f -u sshd | grep pam_oidc_device
-```
-
-To enable detailed tracing temporarily, set `loglevel = debug` or `loglevel = verbose` in the `[runtime]` section of `/etc/pam_oidc_device.conf`.
 
 ---
 
@@ -326,6 +325,65 @@ minimal fonts.
 The full details — each mandate, the concrete WCAG criteria in play, and
 how to report an accessibility barrier — are in the
 [Accessibility guide](docs/accessibility.md).
+
+---
+
+## End-of-Life & Support
+
+**Maintenance & support level.** This product is developed and maintained by
+NCSA CyberInfrastructure on a best-effort basis. There is no paid support
+tier: issue reports, security disclosures (see [SECURITY.md](SECURITY.md)),
+and release updates are handled as maintainer capacity allows.
+
+**End-of-Life status.** As of the last update to this README, no fixed
+End-of-Life or End-of-Support date has been set for this product. When one
+is decided, it will be stated in this section and announced in the
+[CHANGELOG](CHANGELOG.md) ahead of the final release, so operators can plan.
+Following the University of Illinois Technology Services guidance on
+[end-of-life README language for open-source
+tools](https://answers.uillinois.edu/illinois/109544): the End-of-Life date
+(the last date updates, releases, or patches will be provided) will be no
+later than the end-of-life of the nearest limiting dependency, and the
+End-of-Support date (the last date support will be provided) will be no
+earlier than the End-of-Life date — for this project the two are expected
+to be the same date.
+
+**Dependencies to watch.** The module bundles no libraries: it links against
+the host distribution's Linux-PAM, cURL, json-c, and OpenSSL packages. Of
+these, only OpenSSL publishes fixed support horizons, and the one this
+project tracks is the **OpenSSL 3.5 LTS line, supported by upstream until
+2030-04-08** ([OpenSSL release strategy](https://openssl.org/policies/releasestrat.html))
+— the nearest dated runtime dependency across the supported distribution
+matrix: Rocky 10, openSUSE Leap 16.0, Debian 13, Ubuntu 26.04 LTS, and
+current Rocky 9 minors all ship the 3.5 line (RHEL 9.7, November 2025,
+rebased Rocky 9's OpenSSL from the upstream-EOL 3.0 line to 3.5), while
+Rocky 8 ships the 1.1.1 line, whose upstream support ended in September
+2023 and which its vendor patches until Rocky 8's own end-of-life. When
+that date approaches — or when upstream announces a
+successor LTS — this project re-declares its support horizon here. cURL,
+Linux-PAM, and json-c publish no fixed end-of-life dates: their lifetimes
+are governed by the host distribution, as documented in the
+[packaging guide's end-of-life table](docs/packaging.md#supported-distributions--end-of-life-dates),
+which also holds the build-and-test matrix dates (verified against vendor
+lifecycle pages). Security updates to these runtime libraries — including a
+critical libcurl or OpenSSL fix — are applied through the distribution's
+package channel: the module links all four dynamically, so the already-built
+module picks the update up at the next authentication, with **no rebuild or
+re-link** ([dependency horizons](docs/packaging.md#upstream-dependency-horizons)).
+
+**What end-of-life means here.** Reaching end of life means the project
+stops providing updates, releases, and patches — not that installed copies
+stop working: a built module keeps authenticating as long as your
+distribution and identity provider support it. There is no designated
+successor product. On end-of-life the repository will be archived
+read-only; the MIT license continues, so operators may keep building from
+source, fork, or evaluate alternatives at that point.
+
+This end-of-life statement follows University of Illinois Technology
+Services guidance and supports the University's cybersecurity standards for
+application development and maintenance: the
+[Application Development Security Standard (IT-07)](https://go.illinois.edu/secstd-IT07)
+and the [Development Process Standard (IT-08)](https://go.illinois.edu/secstd-IT08).
 
 ---
 

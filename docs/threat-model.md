@@ -26,7 +26,9 @@
   * [7. PKCE Device-Flow Binding (RFC 7636)](#7-pkce-device-flow-binding-rfc-7636)
   * [8. Device-Code Phishing — Residual Risk & Hardening](#8-device-code-phishing--residual-risk--hardening)
   * [9. Provider Rate-Limit Exhaustion — Operational Hardening](#9-provider-rate-limit-exhaustion--operational-hardening)
+  * [10. Harvest-Now-Decrypt-Later (Quantum) Assessment](#10-harvest-now-decrypt-later-quantum-assessment)
 * [Out-of-Scope Security Assumptions](#out-of-scope-security-assumptions)
+* [Reassessment Record](#reassessment-record)
 * [Related Documents](#related-documents)
 
 ---
@@ -279,6 +281,30 @@ LoginGraceTime 120
 
 Verify the effective values with `sudo sshd -T | grep -Ei 'maxstartups|persourcepenalties|maxauthtries|logingracetime'`. The device-code request itself is cheap and disposable (unused codes simply expire), so the operational risk is exhausting the client's rate limit, not user data. Monitor the syslog for device-endpoint errors and the provider's audit console for rate-limit events on this OAuth client.
 
+### 10. Harvest-Now-Decrypt-Later (Quantum) Assessment
+
+The module handles only **short-lived, single-use secrets**: the device code and
+user code (valid for minutes), the access token (scoped to one login and
+scrubbed from process memory before `pam_sm_authenticate()` returns), and the
+optional `client_secret` (operator-provisioned, root-only `0600` config, read
+fresh at each authentication). The module stores nothing at rest — no token
+cache, no session keys, no user data on disk — so the harvest-now-decrypt-later
+attack model has no durable ciphertext to target: by the time a future quantum
+adversary could decrypt a recording, the captured secrets have expired and
+their protection was ephemeral by design.
+
+Transport confidentiality is inherited entirely from the system
+libcurl/OpenSSL stack (TLS 1.2+ with the distribution's cipher suite);
+post-quantum key agreement arrives through distribution updates with **no
+module change required**. The module implements no cryptographic primitives of
+its own — the only custom codec is Base64URL *decoding* for claims inspection
+(RFC 4648 §5), an encoding transform, not a secret-protecting primitive.
+
+**Revisit trigger:** this assessment must be redone if the module ever stores
+refresh tokens or ID tokens at rest, adds a token cache, or begins persisting
+user identity data — any of those would create a decrypt-later target and
+would require long-term-confidentiality (post-quantum) analysis.
+
 ---
 
 ## Out-of-Scope Security Assumptions
@@ -289,6 +315,21 @@ The following factors fall outside the module's operational scope and must be ma
 2. **Terminal Emulator Integrity**: The safety of the remote user's client terminal software when processing standard printable ASCII characters.
 3. **PAM Stack Configuration**: Proper positioning of `pam_oidc_device.so` within system PAM files (e.g., `/etc/pam.d/sshd`) to ensure pre-login checks and environment initializations execute correctly. Refer to the [Getting Started guide](getting-started.md) for recommended stack positioning.
 4. **Approver Vigilance & Provider Approval Pages**: The security of the user's own browser device, and the amount of client context (client name, source IP) the IdP chooses to show on its approval page. The module controls neither; device-code phishing (§8) is mitigated by these out-of-module factors — per-host OAuth client naming, source-network limits, and user awareness.
+
+---
+
+## Reassessment Record
+
+This threat model is a living document: "frozen" must not become "abandoned"
+(the same principle enforced for the vendored code by the drift audit). Append
+a dated entry below whenever the trust boundaries, threat matrix, or mitigation
+posture change materially, and review the model at least annually or before
+any move toward production deployment.
+
+| Date | Trigger / review | Outcome |
+|---|---|---|
+| 2026-12-08 | Comprehensive code review + OWASP-style risk discussion (`CODE_RISK_DISCUSSION.md`, A01–A10:2025) | Findings triaged and resolved or explicitly accepted; supply-chain gaps closed (Dependabot, monthly Trivy image scan, EOL table). **Formal third-party security review: still pending** — the README pre-release warning remains accurate. |
+| 2026-11-08 | Vendored `qrcodegen` provenance pin + upstream drift audit introduced | Supply-chain control added; re-vendoring procedure recorded in `third_party/qrcodegen/AUTHORS`. Threat matrix unchanged. |
 
 ---
 

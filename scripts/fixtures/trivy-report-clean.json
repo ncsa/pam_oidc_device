@@ -1,0 +1,14 @@
+{
+  "SchemaVersion": 2,
+  "ArtifactName": "rockylinux/rockylinux:8",
+  "Metadata": {
+    "OS": { "Family": "rocky", "Name": "8.10" }
+  },
+  "Results": [
+    {
+      "Target": "rockylinux/rockylinux:8 (rocky 8.10)",
+      "Class": "os-pkgs",
+      "Type": "rocky"
+    }
+  ]
+}

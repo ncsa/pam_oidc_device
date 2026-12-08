@@ -50,15 +50,15 @@
  * @param[in] x      Grid column, 0..size+2*QR_QUIET_ZONE-1.
  * @param[in] y      Grid row, 0..size+2*vquiet-1.
  * @param[in] vquiet Vertical quiet zone in module rows (0..QR_QUIET_ZONE).
- * @return 1 if the module is dark, 0 if light (including quiet-zone positions).
+ * @return true if the module is dark, false if light (including quiet-zone positions).
  */
-static int qr_module_is_dark(const uint8_t *qrdata, int size, int x, int y, int vquiet) {
-    int mx = x - QR_QUIET_ZONE;
-    int my = y - vquiet;
+static bool qr_module_is_dark(const uint8_t *qrdata, int size, int x, int y, int vquiet) {
+    const int mx = x - QR_QUIET_ZONE;
+    const int my = y - vquiet;
     if (mx < 0 || my < 0 || mx >= size || my >= size) {
-        return 0;
+        return false;
     }
-    return qrcodegen_getModule(qrdata, mx, my) ? 1 : 0;
+    return qrcodegen_getModule(qrdata, mx, my) ? true : false;
 }
 
 int qr_encode_uri(const char *url, qr_ec_t ec, uint8_t *qrdata, size_t qrdata_cap, int *out_size) {
@@ -70,10 +70,14 @@ int qr_encode_uri(const char *url, qr_ec_t ec, uint8_t *qrdata, size_t qrdata_ca
     }
 
     /* The scratch codeword buffer is stack-allocated per call (bounded by QR_MAX_VERSION),
-     * so concurrent PAM invocations never share mutable state. */
+     * so concurrent PAM invocations never share mutable state. It holds the codeword
+     * stream derived from the verification URI — user code embedded, when the complete
+     * URI is encoded — so it is scrubbed immediately after the encoder returns, on both
+     * exit paths. The qrdata output grid is caller-owned and scrubbed by the caller. */
     uint8_t temp[QR_MATRIX_BYTES_MAX];
     bool ok = qrcodegen_encodeText(url, temp, qrdata, (enum qrcodegen_Ecc)ec, qrcodegen_VERSION_MIN, QR_MAX_VERSION,
                                    qrcodegen_Mask_AUTO, false);
+    secure_memzero(temp, sizeof(temp));
     if (!ok) {
         *out_size = 0;
         return -1;
@@ -123,7 +127,7 @@ static int qr_render_line(char *line, size_t *line_len, const uint8_t *qrdata, i
                           int single_row, qr_style_t style, int scale, int vquiet, char block_char) {
     size_t pos = 0;
     for (int x = 0; x < width; x++) {
-        int dark = qr_module_is_dark(qrdata, size, x, y0, vquiet);
+        const bool dark = qr_module_is_dark(qrdata, size, x, y0, vquiet);
         if (style == QR_STYLE_ASCII) {
             for (int s = 0; s < scale; s++) {
                 if (pos + 2 >= QR_LINE_BUF_MAX) {
@@ -132,7 +136,7 @@ static int qr_render_line(char *line, size_t *line_len, const uint8_t *qrdata, i
                 line[pos++] = (char)(dark ? (unsigned char)block_char : ' ');
             }
         } else {
-            int dark2 = single_row ? 0 : qr_module_is_dark(qrdata, size, x, y0 + 1, vquiet);
+            const bool dark2 = single_row ? false : qr_module_is_dark(qrdata, size, x, y0 + 1, vquiet);
             const char *glyph = " ";
             if (dark && dark2) {
                 glyph = "\342\226\210"; /* U+2588 FULL BLOCK */
@@ -175,9 +179,12 @@ int qr_render_matrix(const uint8_t *qrdata, int size, qr_style_t style, int scal
 
     /* The horizontal quiet zone always keeps the ISO/IEC 18004 4-module minimum (it separates the symbol
      * from the surrounding terminal text); only the vertical zone is configurable, for compactness. */
-    int width = size + (2 * QR_QUIET_ZONE);
-    int height = size + (2 * vquiet);
+    const int width = size + (2 * QR_QUIET_ZONE);
+    const int height = size + (2 * vquiet);
     size_t out_pos = 0;
+    /* `line` holds a single rendered row — a fragment of the symbol that is not
+     * independently decodable to the URI (unlike the caller-owned full-art buffer and
+     * the packed qrdata grid, both scrubbed by their owners), so it stays unscrubbed. */
     char line[QR_LINE_BUF_MAX];
     size_t line_len = 0;
 
@@ -222,33 +229,38 @@ int qr_render_verification_code(const config_t *cfg, loglevel_t loglevel, const 
      * unless the operator chose manual code entry or the provider did not supply it. */
     const char *uri = (cfg->qr_uri_complete && url_complete) ? url_complete : url_plain;
 
+    /* qrdata holds the packed module grid encoding the complete verification URI — user
+     * code embedded, when the complete URI is chosen — so it is scrubbed on every exit
+     * path after the encoder runs (including the failure paths, where the encoder may
+     * have written a partial grid). */
     uint8_t qrdata[QR_MATRIX_BYTES_MAX];
+    int result = -1;
     int size = 0;
     if (qr_encode_uri(uri, cfg->qr_ec_level, qrdata, sizeof(qrdata), &size) != 0) {
-        if (pamh) {
-            pam_oauth_log(pamh, loglevel, LOGLEVEL_DEBUG, LOG_DEBUG,
-                          "QR code skipped: verification URI does not fit in a version-%d symbol at the configured "
-                          "error-correction level",
-                          QR_MAX_VERSION);
-        }
-        return -1;
+        pam_oauth_log(pamh, loglevel, LOGLEVEL_DEBUG, LOG_DEBUG,
+                      "QR code skipped: verification URI does not fit in a version-%d symbol at the configured "
+                      "error-correction level",
+                      QR_MAX_VERSION);
+        goto cleanup;
     }
 
     /* Reserve one byte for the NUL terminator. No trailing separator blank line is appended: the bottom
      * quiet zone already separates the rendered art from the text prompt that follows it. */
-    int header_len = snprintf(out, out_len - 1, "%s\n", QR_HEADER_LINE);
+    const int header_len = snprintf(out, out_len - 1, "%s\n", QR_HEADER_LINE);
     if (header_len < 0 || (size_t)header_len >= out_len - 1) {
-        return -1;
+        goto cleanup;
     }
-    size_t art_cap = out_len - (size_t)header_len - 1;
+    const size_t art_cap = out_len - (size_t)header_len - 1;
     if (qr_render_matrix(qrdata, size, cfg->qr_style, cfg->qr_scale, cfg->qr_block_char[0], cfg->qr_vertical_quiet_zone,
                          out + header_len, art_cap) != 0) {
-        if (pamh) {
-            pam_oauth_log(pamh, loglevel, LOGLEVEL_DEBUG, LOG_DEBUG,
-                          "QR code skipped: rendered output exceeds the terminal buffer capacity");
-        }
-        return -1;
+        pam_oauth_log(pamh, loglevel, LOGLEVEL_DEBUG, LOG_DEBUG,
+                      "QR code skipped: rendered output exceeds the terminal buffer capacity");
+        goto cleanup;
     }
     /* qr_render_matrix() NUL-terminates the art after its final newline, so the block is complete. */
-    return 0;
+    result = 0;
+
+cleanup:
+    secure_memzero(qrdata, sizeof(qrdata));
+    return result;
 }

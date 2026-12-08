@@ -19,6 +19,7 @@
 
 #include "../include/pam_oidc_device.h"
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,6 +27,27 @@
 
 /** @brief Maximum formatted length of a single syslog line emitted by pam_oauth_log(). */
 #define PAM_OAUTH_LOG_LINE_LEN 8192U
+
+/**
+ * @brief Level (and handle) gate for `pam_oauth_log()`, for call sites that must
+ *        not build a log line's arguments unless the line will actually be emitted.
+ *
+ * Mirrors exactly the emission condition inside `pam_oauth_log()`: a message is
+ * emitted only when `pamh` is live, the configured level is not `LOGLEVEL_NONE`,
+ * and the configured level is at or above the message's required level. Call
+ * sites that serialize provider data (e.g. `json_object_to_json_string_ext()`)
+ * must gate that work on this predicate: the serialization is a json-c-owned
+ * heap copy of (potentially PII-bearing) content that the tree scrub does not
+ * cover, so it must be built only when it will be used — and then scrubbed.
+ *
+ * @param[in] pamh      PAM framework handle context (NULL never logs).
+ * @param[in] cfg_level Configured runtime log level threshold.
+ * @param[in] msg_level Minimum verbosity level required to emit the message.
+ * @return 1 when a `pam_oauth_log()` call with these arguments would emit, 0 otherwise.
+ */
+int pam_oauth_will_log(const pam_handle_t *pamh, loglevel_t cfg_level, loglevel_t msg_level) {
+    return pamh != NULL && cfg_level != LOGLEVEL_NONE && cfg_level >= msg_level;
+}
 
 /**
  * @brief Central level-filtered logging wrapper for PAM syslog messages.
@@ -51,7 +73,7 @@
  * @param[in] fmt       Printf-style format string.
  */
 void pam_oauth_log(pam_handle_t *pamh, loglevel_t cfg_level, loglevel_t msg_level, int priority, const char *fmt, ...) {
-    if (!pamh || cfg_level == LOGLEVEL_NONE || cfg_level < msg_level) {
+    if (!pam_oauth_will_log(pamh, cfg_level, msg_level)) {
         return;
     }
     va_list args;
@@ -61,7 +83,7 @@ void pam_oauth_log(pam_handle_t *pamh, loglevel_t cfg_level, loglevel_t msg_leve
 #pragma GCC diagnostic ignored "-Wformat-nonliteral"
     /* `fmt` is a compile-time literal at every call site; untrusted bytes flow only via
      * the argument values, and vsnprintf enforces the length bound. */
-    int n = vsnprintf(line, sizeof(line), fmt, args); // flawfinder: ignore
+    const int n = vsnprintf(line, sizeof(line), fmt, args); // flawfinder: ignore
 #pragma GCC diagnostic pop
     va_end(args);
     if (n < 0) {
@@ -72,9 +94,9 @@ void pam_oauth_log(pam_handle_t *pamh, loglevel_t cfg_level, loglevel_t msg_leve
         pam_syslog(pamh, priority, "%s", "pam_oidc_device: log line dropped (message rendering error)");
         return;
     }
-    size_t len = (n >= (int)sizeof(line)) ? sizeof(line) - 1U : (size_t)n;
+    const size_t len = (n >= (int)sizeof(line)) ? sizeof(line) - 1U : (size_t)n;
     /* Worst case: every byte becomes a 4-character "\xHH" escape. */
-    char *escaped = malloc((len * 4U) + 1U);
+    char *const escaped = malloc((len * 4U) + 1U);
     if (!escaped) {
         /* Allocation failure: emit a static marker so operators can see that log
          * output was attempted but could not be escaped; withhold the original
@@ -150,14 +172,14 @@ static size_t write_callback(void *contents, size_t size, size_t nmemb, void *us
     if (size != 0 && nmemb > SIZE_MAX / size) {
         return 0;
     }
-    size_t realsize = size * nmemb;
-    http_response_t *mem = (http_response_t *)userp;
+    const size_t realsize = size * nmemb;
+    http_response_t *const mem = (http_response_t *)userp;
 
     if (realsize > MAX_HTTP_RESPONSE_SIZE - mem->size) {
         return 0;
     }
 
-    char *ptr = realloc(mem->body, mem->size + realsize + 1);
+    char *const ptr = realloc(mem->body, mem->size + realsize + 1);
     if (!ptr) {
         return 0;
     }
@@ -244,7 +266,7 @@ int discovery_json_advertises_s256(const struct json_object *doc) {
     if (json_object_get_type(arr) != json_type_array) {
         return 0;
     }
-    size_t len = json_object_array_length(arr);
+    const size_t len = json_object_array_length(arr);
     for (size_t i = 0; i < len; i++) {
         /* JSON_ARRAY_IDX (public header) selects the index type the linked json-c expects. */
         struct json_object *el = json_object_array_get_idx(arr, JSON_ARRAY_IDX(i));
@@ -290,7 +312,7 @@ int discovery_probe_pkce(const char *url, const char *proxy, int *supported, log
         return -1;
     }
 
-    struct json_object *doc = json_tokener_parse(resp.body);
+    struct json_object *const doc = json_tokener_parse(resp.body);
     free_http_response(&resp);
     if (!doc || json_object_get_type(doc) != json_type_object) {
         if (doc) {
@@ -307,10 +329,10 @@ int discovery_probe_pkce(const char *url, const char *proxy, int *supported, log
         return -1;
     }
 
-    int s256 = discovery_json_advertises_s256(doc);
+    const bool s256 = discovery_json_advertises_s256(doc) != 0;
     struct json_object *dev_ep = NULL;
-    int has_device_endpoint = json_object_object_get_ex(doc, "device_authorization_endpoint", &dev_ep) &&
-                              json_object_get_type(dev_ep) == json_type_string;
+    const bool has_device_endpoint = json_object_object_get_ex(doc, "device_authorization_endpoint", &dev_ep) &&
+                                     json_object_get_type(dev_ep) == json_type_string;
 
     if (s256 && has_device_endpoint) {
         *supported = 1;
@@ -351,7 +373,9 @@ static void scrub_and_free_slist(struct curl_slist *headers) {
     while (it != NULL) {
         struct curl_slist *const next = it->next;
         if (it->data != NULL) {
-            secure_memzero(it->data, strlen(it->data));
+            /* strlen + 1: scrub the string bytes AND the terminating NUL,
+             * matching the module-wide convention. */
+            secure_memzero(it->data, strlen(it->data) + 1);
         }
         it = next;
     }
@@ -400,9 +424,7 @@ int http_request(const char *method, const char *url, const char *postfields, co
     memset(resp, 0, sizeof(http_response_t));
 
     if (oauth_http_global_init() != 0) {
-        if (pamh) {
-            pam_oauth_log(pamh, loglevel, LOGLEVEL_ERROR, LOG_ERR, "Global libcurl initialization failed");
-        }
+        pam_oauth_log(pamh, loglevel, LOGLEVEL_ERROR, LOG_ERR, "Global libcurl initialization failed");
         return -1;
     }
 
@@ -418,11 +440,9 @@ int http_request(const char *method, const char *url, const char *postfields, co
                       "HTTP Request includes Bearer authorization token header");
     }
 
-    CURL *curl = curl_easy_init();
+    CURL *const curl = curl_easy_init();
     if (!curl) {
-        if (pamh) {
-            pam_oauth_log(pamh, loglevel, LOGLEVEL_ERROR, LOG_ERR, "Failed to initialize easy cURL handle");
-        }
+        pam_oauth_log(pamh, loglevel, LOGLEVEL_ERROR, LOG_ERR, "Failed to initialize easy cURL handle");
         return -1;
     }
 
@@ -430,7 +450,7 @@ int http_request(const char *method, const char *url, const char *postfields, co
 
     /* Set default request content negotiation headers */
     if (strcmp(method, "POST") == 0) {
-        struct curl_slist *tmp = curl_slist_append(headers, "Content-Type: application/x-www-form-urlencoded");
+        struct curl_slist *const tmp = curl_slist_append(headers, "Content-Type: application/x-www-form-urlencoded");
         if (!tmp) {
             scrub_and_free_slist(headers);
             curl_easy_cleanup(curl);
@@ -438,7 +458,7 @@ int http_request(const char *method, const char *url, const char *postfields, co
         }
         headers = tmp;
     } else {
-        struct curl_slist *tmp = curl_slist_append(headers, "Accept: application/json");
+        struct curl_slist *const tmp = curl_slist_append(headers, "Accept: application/json");
         if (!tmp) {
             scrub_and_free_slist(headers);
             curl_easy_cleanup(curl);
@@ -452,11 +472,9 @@ int http_request(const char *method, const char *url, const char *postfields, co
         /* Sized to hold "Authorization: Bearer <token>" for a token up to MAX_ACCESS_TOKEN_LEN,
          * plus the terminating NUL. The overflow check below is a defensive backstop. */
         char auth_hdr[MAX_ACCESS_TOKEN_LEN + sizeof("Authorization: Bearer ")];
-        int written = snprintf(auth_hdr, sizeof(auth_hdr), "Authorization: Bearer %s", bearer_token);
+        const int written = snprintf(auth_hdr, sizeof(auth_hdr), "Authorization: Bearer %s", bearer_token);
         if (written < 0 || (size_t)written >= sizeof(auth_hdr)) {
-            if (pamh) {
-                pam_oauth_log(pamh, loglevel, LOGLEVEL_ERROR, LOG_ERR, "Bearer token header exceeds buffer capacity");
-            }
+            pam_oauth_log(pamh, loglevel, LOGLEVEL_ERROR, LOG_ERR, "Bearer token header exceeds buffer capacity");
             /* Even on the overflow error path, snprintf has already copied a
              * (truncated) prefix of the Bearer token into `auth_hdr`; scrub the
              * stack buffer before returning so that no partial token survives in
@@ -468,7 +486,7 @@ int http_request(const char *method, const char *url, const char *postfields, co
             curl_easy_cleanup(curl);
             return -1;
         }
-        struct curl_slist *tmp = curl_slist_append(headers, auth_hdr);
+        struct curl_slist *const tmp = curl_slist_append(headers, auth_hdr);
         secure_memzero(auth_hdr, sizeof(auth_hdr));
         if (!tmp) {
             scrub_and_free_slist(headers);
@@ -483,10 +501,8 @@ int http_request(const char *method, const char *url, const char *postfields, co
     do {                                                                                                               \
         err = curl_easy_setopt(curl, opt, val);                                                                        \
         if (err != CURLE_OK) {                                                                                         \
-            if (pamh) {                                                                                                \
-                pam_oauth_log(pamh, loglevel, LOGLEVEL_ERROR, LOG_ERR, "curl_easy_setopt error: %s",                   \
-                              curl_easy_strerror(err));                                                                \
-            }                                                                                                          \
+            pam_oauth_log(pamh, loglevel, LOGLEVEL_ERROR, LOG_ERR, "curl_easy_setopt error: %s",                       \
+                          curl_easy_strerror(err));                                                                    \
             scrub_and_free_slist(headers);                                                                             \
             curl_easy_cleanup(curl);                                                                                   \
             return -1;                                                                                                 \
@@ -576,10 +592,8 @@ int http_request(const char *method, const char *url, const char *postfields, co
                       "HTTP %s %s completed: HTTP status %ld, body size=%zu bytes", method, url, resp->status_code,
                       resp->size);
     } else {
-        if (pamh) {
-            pam_oauth_log(pamh, loglevel, LOGLEVEL_ERROR, LOG_ERR, "cURL request failed for %s: %s", url,
-                          curl_easy_strerror(resp->curl_code));
-        }
+        pam_oauth_log(pamh, loglevel, LOGLEVEL_ERROR, LOG_ERR, "cURL request failed for %s: %s", url,
+                      curl_easy_strerror(resp->curl_code));
     }
 
     scrub_and_free_slist(headers);

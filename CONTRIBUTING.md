@@ -2,6 +2,12 @@
 
 Thank you for contributing to the `pam_oidc_device` project!
 
+This guide covers the day-to-day contribution workflow. The end-to-end
+lifecycle — intake, standards, review, the verification gate matrix, the
+release process, distribution, and the security lifecycle — is mapped with
+links to each authoritative source in the
+[Software Development Life Cycle guide](docs/developer/sdlc.md).
+
 ## Code Style & Formatting
 
 This project enforces strict modern C coding guidelines. Before submitting a Pull Request, format **and** verify all C source, header, and test files (the exact scope CI checks):

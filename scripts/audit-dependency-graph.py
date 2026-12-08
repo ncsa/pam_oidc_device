@@ -142,26 +142,50 @@ def main():
     for pkg in nodes:
         if source == "REST":
             manifest = ", ".join(m.get("path", "?") for m in pkg.get("manifests", [])) or "?"
-            licenses = []
+            display_licenses = []
+            audit_ids = []
         else:
             manifest = pkg.get("manifestName", "?")
-            licenses = sorted({
-                lic["license"]["name"]
-                for lic in pkg.get("licenses", [])
-                if lic.get("license")
-            })
+            raw = pkg.get("licenses")
+            if not isinstance(raw, list) or not all(
+                    isinstance(lic, dict) for lic in raw):
+                # Unexpected payload shape: fail closed with a clean message
+                # instead of a traceback (or worse, silently skipping the
+                # audit) — including a list holding non-dict entries, which
+                # would otherwise filter down to an empty license set and
+                # record no failure for that package.
+                failures.append("unparseable 'licenses' payload on {} ({})".format(
+                    pkg.get("name"), manifest))
+                display_licenses = ["unparseable"]
+                audit_ids = []
+            else:
+                lic_objs = [lic.get("license") or {}
+                            for lic in raw]
+                display_licenses = sorted({
+                    str(lic.get("name") or lic.get("key") or "unknown")
+                    for lic in lic_objs
+                })
+                # Audit on GitHub's license KEY (SPDX-ish identifier: "mit",
+                # "bsd-3-clause", ...) — the allowlist holds key forms, and a
+                # display name like "MIT License" would never match "MIT".
+                # Fall back to the display name when the key is absent so
+                # nothing silently passes the audit.
+                audit_ids = sorted({
+                    str(lic.get("key") or lic.get("name") or "unknown").upper()
+                    for lic in lic_objs
+                })
         print("{}: {}@{}  (manifest: {})  licenses={}".format(
             pkg.get("ecosystem", "?"),
             pkg.get("name", "?"),
             pkg.get("version", "?"),
             manifest,
-            licenses or ["unknown"],
+            display_licenses or ["unknown"],
         ))
-        for lic in licenses:
-            if lic.upper() not in ALLOWED_LICENSES:
+        for lic_id in audit_ids:
+            if lic_id not in ALLOWED_LICENSES:
                 failures.append(
                     "non-allowlisted license '{}' on {} ({})".format(
-                        lic, pkg.get("name"), manifest))
+                        lic_id, pkg.get("name"), manifest))
         if str(pkg.get("name", "")).lower() not in notices:
             print("  WARN: '{}' is not declared in THIRD_PARTY_NOTICES.md — "
                   "add an entry before merging.".format(pkg.get("name")))

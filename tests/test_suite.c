@@ -2102,7 +2102,7 @@ static void test_poll_loop_malformed_pending_definitive_abort(void **state) {
         assert_int_equal(g_fake_perform_count, 1);
 
         if (postfields) {
-            secure_memzero(postfields, strlen(postfields));
+            secure_memzero(postfields, strlen(postfields) + 1);
             free(postfields);
         }
         secure_zero_json_tree(tok_json);
@@ -2175,7 +2175,36 @@ static void test_request_device_authorization_parses_provider_response(void **st
 
     /* Teardown mirrors pam_sm_authenticate()'s cleanup discipline. */
     if (postfields) {
-        secure_memzero(postfields, strlen(postfields));
+        secure_memzero(postfields, strlen(postfields) + 1);
+        free(postfields);
+    }
+    secure_zero_json_tree(dev_json);
+    if (dev_json) {
+        json_object_put(dev_json);
+    }
+    free_http_response(&resp);
+
+    /* Second scenario: a provider advertising an interval below the RFC 8628
+     * 5 s minimum is clamped UP to MIN_POLL_INTERVAL (the mirror of the
+     * downward clamp asserted above). expires_in stays below the
+     * max_poll_seconds cap (default 120) so only the interval clamp is
+     * observable here. */
+    g_fake_curl_body = "{\"device_code\":\"DEV123\",\"user_code\":\"ABCD-EFGH\","
+                       "\"verification_uri\":\"https://idp.example.com/verify\","
+                       "\"interval\":1,\"expires_in\":90}";
+    memset(&dev, 0, sizeof(dev));
+    dev_json = NULL;
+    postfields = NULL;
+    memset(&resp, 0, sizeof(resp));
+    assert_int_equal(
+        request_device_authorization(NULL, &cfg, LOGLEVEL_NONE, 0, NULL, curl, &dev, &resp, &dev_json, &postfields),
+        PAM_SUCCESS);
+    assert_int_equal(dev.poll_interval, MIN_POLL_INTERVAL);
+    assert_int_equal(dev.expires_in, 90);
+
+    /* Teardown for the second scenario: same scrub-and-release discipline. */
+    if (postfields) {
+        secure_memzero(postfields, strlen(postfields) + 1);
         free(postfields);
     }
     secure_zero_json_tree(dev_json);
@@ -2184,6 +2213,65 @@ static void test_request_device_authorization_parses_provider_response(void **st
     }
     free_http_response(&resp);
     curl_easy_cleanup(curl);
+}
+
+/**
+ * @brief Unit test pinning the recursion bound of `secure_zero_json_tree()`.
+ *
+ * The scrub recursion is bounded by json-c's parser, not by the function
+ * itself: every tree the module scrubs originates from `json_tokener_parse()`,
+ * whose tokener enforces a fixed nesting-depth limit (`JSON_TOKENER_MAX_DEPTH`
+ * = 32 in current json-c releases). This test pins both halves of that
+ * invariant: a document nested past the limit is rejected at parse time (so a
+ * provider cannot drive the recursion without bound), and a tree nested well
+ * within the limit is scrubbed through every level down to its string leaf.
+ *
+ * @param[in,out] state CMocka test state context (unused).
+ */
+static void test_secure_zero_json_tree_depth_bound(void **state) {
+    (void)state;
+
+    /* Half 1: 64 nesting levels far exceed json-c's tokener depth limit, so
+     * the document is rejected at parse time and never reaches the scrub.
+     * Every snprintf return is bounds-checked (positive, non-truncating)
+     * before it advances the write offset. */
+    char deep[160];
+    size_t off = 0;
+    int w = 0;
+    for (int i = 0; i < 64; i++) {
+        w = snprintf(deep + off, sizeof(deep) - off, "[");
+        assert_true(w > 0 && (size_t)w < sizeof(deep) - off);
+        off += (size_t)w;
+    }
+    w = snprintf(deep + off, sizeof(deep) - off, "1");
+    assert_true(w > 0 && (size_t)w < sizeof(deep) - off);
+    off += (size_t)w;
+    for (int i = 0; i < 64; i++) {
+        w = snprintf(deep + off, sizeof(deep) - off, "]");
+        assert_true(w > 0 && (size_t)w < sizeof(deep) - off);
+        off += (size_t)w;
+    }
+    struct json_object *rejected = json_tokener_parse(deep);
+    assert_null(rejected);
+    if (rejected) {
+        json_object_put(rejected);
+    }
+
+    /* Half 2: a 16-level tree (within the parse limit) is scrubbed all the way
+     * down: the string leaf's buffer is zeroed in place, so the string the
+     * tree still owns reads back empty. */
+    struct json_object *leaf = json_object_new_string("sensitive-leaf-value");
+    assert_non_null(leaf);
+    struct json_object *tree = leaf;
+    for (int i = 0; i < 16; i++) {
+        struct json_object *outer = json_object_new_array();
+        assert_non_null(outer);
+        assert_int_equal(json_object_array_add(outer, tree), 0);
+        tree = outer;
+    }
+    secure_zero_json_tree(tree);
+    assert_true(json_object_get_string(leaf)[0] == '\0');
+    json_object_put(tree);
 }
 
 /**
@@ -2232,7 +2320,7 @@ static void test_poll_loop_immediate_token_success(void **state) {
     secure_memzero(access_token, strlen(access_token));
     free(access_token);
     if (postfields) {
-        secure_memzero(postfields, strlen(postfields));
+        secure_memzero(postfields, strlen(postfields) + 1);
         free(postfields);
     }
     secure_zero_json_tree(tok_json);
@@ -2295,7 +2383,7 @@ static void test_poll_loop_pending_then_deadline_expiry(void **state) {
     assert_int_equal(g_fake_perform_count, 1);
 
     if (postfields) {
-        secure_memzero(postfields, strlen(postfields));
+        secure_memzero(postfields, strlen(postfields) + 1);
         free(postfields);
     }
     secure_zero_json_tree(tok_json);
@@ -2308,10 +2396,10 @@ static void test_poll_loop_pending_then_deadline_expiry(void **state) {
 
 /**
  * @brief Pins the definitive provider-error classifications in the poll loop:
- *        expired_token -> TOKEN_PHASE_EXPIRED, access_denied ->
- *        TOKEN_PHASE_DENIED, and any other provider error (here server_error)
- *        -> TOKEN_PHASE_UNAVAILABLE, each failing with PAM_AUTH_ERR and no
- *        token issued.
+ *        expired_token -> TOKEN_PHASE_EXPIRED, access_denied and Entra ID's
+ *        non-RFC authorization_declined spelling -> TOKEN_PHASE_DENIED, and any
+ *        other provider error (here server_error) -> TOKEN_PHASE_UNAVAILABLE,
+ *        each failing with PAM_AUTH_ERR and no token issued.
  *
  * @param[in,out] state CMocka test state context (unused).
  */
@@ -2321,10 +2409,12 @@ static void test_poll_loop_maps_provider_error_phases(void **state) {
         "{\"error\":\"expired_token\"}",
         "{\"error\":\"access_denied\"}",
         "{\"error\":\"server_error\"}",
+        "{\"error\":\"authorization_declined\"}",
     };
-    static const token_phase_t expected[] = {TOKEN_PHASE_EXPIRED, TOKEN_PHASE_DENIED, TOKEN_PHASE_UNAVAILABLE};
+    static const token_phase_t expected[] = {TOKEN_PHASE_EXPIRED, TOKEN_PHASE_DENIED, TOKEN_PHASE_UNAVAILABLE,
+                                             TOKEN_PHASE_DENIED};
 
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         reset_fake_curl_transport();
         config_t cfg;
         init_config_defaults(&cfg);
@@ -2361,7 +2451,7 @@ static void test_poll_loop_maps_provider_error_phases(void **state) {
         assert_int_equal(g_fake_perform_count, 1);
 
         if (postfields) {
-            secure_memzero(postfields, strlen(postfields));
+            secure_memzero(postfields, strlen(postfields) + 1);
             free(postfields);
         }
         secure_zero_json_tree(tok_json);
@@ -2743,6 +2833,25 @@ static void test_verify_group_membership_lists(void **state) {
     assert_int_equal(verify_group_membership(uinfo, &cfg, NULL), 0);
     json_object_put(uinfo);
 
+    /* Deny precedence is element-order independent (same lists as above, denied
+     * group first): the deny match breaks the scan before the allowed element is
+     * reached, and the refusal stands. */
+    uinfo = json_tokener_parse("{\"groups\":[\"contractors\",\"sysadmins\"]}");
+    assert_non_null(uinfo);
+    assert_int_equal(verify_group_membership(uinfo, &cfg, NULL), 0);
+    json_object_put(uinfo);
+
+    /* Mirror order for the allow-only case: an allowed group is found regardless
+     * of its position (no deny match breaks the scan). */
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.case_sensitive = 1;
+    cfg.loglevel = LOGLEVEL_NONE;
+    strncpy(cfg.allow_groups, "sysadmins", sizeof(cfg.allow_groups) - 1);
+    uinfo = json_tokener_parse("{\"groups\":[\"users\",\"sysadmins\",\"developers\"]}");
+    assert_non_null(uinfo);
+    assert_int_equal(verify_group_membership(uinfo, &cfg, NULL), 1);
+    json_object_put(uinfo);
+
     /* deny-only: user holds no denied group -> allowed. */
     memset(&cfg, 0, sizeof(cfg));
     cfg.case_sensitive = 1;
@@ -2811,6 +2920,13 @@ static void test_verify_group_membership_delimiter(void **state) {
     strncpy(cfg.allow_groups, "urn:m:grp-b", sizeof(cfg.allow_groups) - 1);
     strncpy(cfg.deny_groups, "urn:m:grp-a", sizeof(cfg.deny_groups) - 1);
     uinfo = json_tokener_parse("{\"member_of\":\"urn:m:grp-a;urn:m:grp-b;urn:m:grp-c\"}");
+    assert_non_null(uinfo);
+    assert_int_equal(verify_group_membership(uinfo, &cfg, NULL), 0);
+    json_object_put(uinfo);
+
+    /* Deny precedence is token-order independent (same lists as above, allowed
+     * entry first): the earlier allow match cannot outrank the later denied entry. */
+    uinfo = json_tokener_parse("{\"member_of\":\"urn:m:grp-b;urn:m:grp-a\"}");
     assert_non_null(uinfo);
     assert_int_equal(verify_group_membership(uinfo, &cfg, NULL), 0);
     json_object_put(uinfo);
@@ -3195,7 +3311,11 @@ static int test_pam_capture_conv(int num_messages, const struct pam_message **me
 }
 
 /**
- * @brief Unit test verifying the three-state `clickable_url` parser (auto/true/false).
+ * @brief Unit test verifying the boolean `clickable_url` parser (true/false).
+ *
+ * The former tri-state `auto` value is gone (it could never activate in a real
+ * login path: client env variables do not reach the PAM environment during
+ * authentication) and is now rejected like any other invalid boolean.
  *
  * @param[in,out] state CMocka test state context (unused).
  */
@@ -3214,26 +3334,6 @@ static void test_parse_config_file_clickable_url_modes(void **state) {
     FILE *f;
 
     init_config_defaults(&cfg); /* clickable_url = 0 (off) */
-
-    snprintf(text, sizeof(text),
-             "%s"
-             "clickable_url = auto\n",
-             prefix);
-    f = open_config_stream(text);
-    assert_non_null(f);
-    assert_int_equal(parse_config_file(f, &cfg, NULL), 0);
-    fclose(f);
-    assert_int_equal(cfg.clickable_url, 2);
-
-    snprintf(text, sizeof(text),
-             "%s"
-             "clickable_url = AUTO\n",
-             prefix);
-    f = open_config_stream(text);
-    assert_non_null(f);
-    assert_int_equal(parse_config_file(f, &cfg, NULL), 0);
-    fclose(f);
-    assert_int_equal(cfg.clickable_url, 2);
 
     snprintf(text, sizeof(text),
              "%s"
@@ -3265,6 +3365,18 @@ static void test_parse_config_file_clickable_url_modes(void **state) {
     fclose(f);
     assert_int_equal(cfg.clickable_url, 0);
 
+    /* The removed tri-state "auto" value is rejected like any invalid boolean;
+     * the parse fails closed and the member keeps its prior value. */
+    snprintf(text, sizeof(text),
+             "%s"
+             "clickable_url = auto\n",
+             prefix);
+    f = open_config_stream(text);
+    assert_non_null(f);
+    assert_int_equal(parse_config_file(f, &cfg, NULL), -1);
+    fclose(f);
+    assert_int_equal(cfg.clickable_url, 0); /* rejected value leaves the member untouched */
+
     snprintf(text, sizeof(text),
              "%s"
              "clickable_url = sometimes\n",
@@ -3277,16 +3389,17 @@ static void test_parse_config_file_clickable_url_modes(void **state) {
 }
 
 /**
- * @brief Unit test verifying `[prompt] clickable_url = auto` resolves OSC 8 rendering
- *        from the PAM session environment at prompt time.
+ * @brief Unit test verifying `[prompt] clickable_url` rendering (true/false).
  *
- * Positive identifications (TERM_PROGRAM allow-list; VTE_VERSION >= 5800) render the OSC 8
- * decoration; known-negative or unknown terminals keep the plain URL with no control
- * bytes; explicit true/false overrides beat the environment in both directions.
+ * The off default and explicit false render the plain URL with no control
+ * bytes; explicit true wraps the verification URL(s) in well-formed OSC 8
+ * sequences. (The former `auto` mode — environment-based terminal detection —
+ * is gone: no real login path exposes terminal-identifying variables in the
+ * PAM environment during authentication.)
  *
  * @param[in,out] state CMocka test state context (unused).
  */
-static void test_present_signin_prompt_clickable_url_auto(void **state) {
+static void test_present_signin_prompt_clickable_url_rendering(void **state) {
     (void)state;
     static struct pam_conv capture_conv = {test_pam_capture_conv, NULL};
     pam_handle_t *pamh = NULL;
@@ -3303,70 +3416,26 @@ static void test_present_signin_prompt_clickable_url_auto(void **state) {
 
     assert_int_equal(pam_start("pam_oidc_device_test", "probeuser", &capture_conv, &pamh), PAM_SUCCESS);
     assert_non_null(pamh);
-    /* Make the outcome independent of the host environment. */
-    (void)pam_putenv(pamh, "TERM_PROGRAM");
-    (void)pam_putenv(pamh, "VTE_VERSION");
 
-    /* The off default stays plain even on a positively identified terminal. */
-    assert_int_equal(pam_putenv(pamh, "TERM_PROGRAM=iTerm.app"), 0);
-    g_captured_text_info_len = 0;
-    assert_int_equal(present_signin_prompt(pamh, &cfg, LOGLEVEL_NONE, &dev), PAM_SUCCESS);
-    assert_null(strchr(g_captured_text_info, '\x1b'));
-
-    /* Opt into auto: positive TERM_PROGRAM identification -> OSC 8 decoration. */
-    cfg.clickable_url = 2;
-    g_captured_text_info_len = 0;
-    assert_int_equal(present_signin_prompt(pamh, &cfg, LOGLEVEL_NONE, &dev), PAM_SUCCESS);
-    assert_true(strstr(g_captured_text_info, "\x1b]8;;https://auth.edu/dev?c=1\x07") != NULL);
-
-    /* Known-negative terminal (macOS Terminal.app) -> plain URL, no control bytes. */
-    assert_int_equal(pam_putenv(pamh, "TERM_PROGRAM=Apple_Terminal"), 0);
+    /* The off default renders the plain URL, no control bytes. */
     g_captured_text_info_len = 0;
     assert_int_equal(present_signin_prompt(pamh, &cfg, LOGLEVEL_NONE, &dev), PAM_SUCCESS);
     assert_null(strchr(g_captured_text_info, '\x1b'));
     assert_true(strstr(g_captured_text_info, "https://auth.edu/dev?c=1") != NULL);
 
-    /* VTE terminals: >= 0.58 (5800) decorates, older stays plain; the boundary is pinned
-     * on both sides (5800 decorates, 5799 stays plain). */
-    assert_int_equal(pam_putenv(pamh, "TERM_PROGRAM"), 0);
-    assert_int_equal(pam_putenv(pamh, "VTE_VERSION=6800"), 0);
-    g_captured_text_info_len = 0;
-    assert_int_equal(present_signin_prompt(pamh, &cfg, LOGLEVEL_NONE, &dev), PAM_SUCCESS);
-    assert_true(strstr(g_captured_text_info, "\x1b]8;;https://auth.edu/dev?c=1\x07") != NULL);
-
-    assert_int_equal(pam_putenv(pamh, "VTE_VERSION=5800"), 0);
-    g_captured_text_info_len = 0;
-    assert_int_equal(present_signin_prompt(pamh, &cfg, LOGLEVEL_NONE, &dev), PAM_SUCCESS);
-    assert_true(strstr(g_captured_text_info, "\x1b]8;;https://auth.edu/dev?c=1\x07") != NULL);
-
-    assert_int_equal(pam_putenv(pamh, "VTE_VERSION=5799"), 0);
-    g_captured_text_info_len = 0;
-    assert_int_equal(present_signin_prompt(pamh, &cfg, LOGLEVEL_NONE, &dev), PAM_SUCCESS);
-    assert_null(strchr(g_captured_text_info, '\x1b'));
-
-    assert_int_equal(pam_putenv(pamh, "VTE_VERSION=5400"), 0);
-    g_captured_text_info_len = 0;
-    assert_int_equal(present_signin_prompt(pamh, &cfg, LOGLEVEL_NONE, &dev), PAM_SUCCESS);
-    assert_null(strchr(g_captured_text_info, '\x1b'));
-
-    /* Nothing identified -> plain (the safe direction). */
-    assert_int_equal(pam_putenv(pamh, "VTE_VERSION"), 0);
-    g_captured_text_info_len = 0;
-    assert_int_equal(present_signin_prompt(pamh, &cfg, LOGLEVEL_NONE, &dev), PAM_SUCCESS);
-    assert_null(strchr(g_captured_text_info, '\x1b'));
-
-    /* Explicit true beats a known-negative terminal; explicit false beats a known one. */
-    assert_int_equal(pam_putenv(pamh, "TERM_PROGRAM=Apple_Terminal"), 0);
+    /* Explicit true wraps both verification URLs in well-formed OSC 8 sequences. */
     cfg.clickable_url = 1;
     g_captured_text_info_len = 0;
     assert_int_equal(present_signin_prompt(pamh, &cfg, LOGLEVEL_NONE, &dev), PAM_SUCCESS);
     assert_true(strstr(g_captured_text_info, "\x1b]8;;https://auth.edu/dev?c=1\x07") != NULL);
+    assert_true(strstr(g_captured_text_info, "\x1b]8;;https://auth.edu/dev\x07") != NULL);
 
-    assert_int_equal(pam_putenv(pamh, "TERM_PROGRAM=iTerm.app"), 0);
+    /* Explicit false renders plain again. */
     cfg.clickable_url = 0;
     g_captured_text_info_len = 0;
     assert_int_equal(present_signin_prompt(pamh, &cfg, LOGLEVEL_NONE, &dev), PAM_SUCCESS);
     assert_null(strchr(g_captured_text_info, '\x1b'));
+    assert_true(strstr(g_captured_text_info, "https://auth.edu/dev?c=1") != NULL);
 
     assert_int_equal(pam_end(pamh, PAM_SUCCESS), PAM_SUCCESS);
 }
@@ -4900,6 +4969,7 @@ int main(void) {
         cmocka_unit_test(test_poll_request_budget_whole_second_zero),
         cmocka_unit_test(test_form_field_append_overflow_guard),
         cmocka_unit_test(test_request_device_authorization_parses_provider_response),
+        cmocka_unit_test(test_secure_zero_json_tree_depth_bound),
         cmocka_unit_test(test_poll_loop_immediate_token_success),
         cmocka_unit_test(test_poll_loop_pending_then_deadline_expiry),
         cmocka_unit_test(test_poll_loop_maps_provider_error_phases),
@@ -4911,7 +4981,7 @@ int main(void) {
         cmocka_unit_test(test_qr_render_golden_utf8),
         cmocka_unit_test(test_qr_scan_roundtrip),
         cmocka_unit_test(test_parse_config_file_clickable_url_modes),
-        cmocka_unit_test(test_present_signin_prompt_clickable_url_auto),
+        cmocka_unit_test(test_present_signin_prompt_clickable_url_rendering),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);
