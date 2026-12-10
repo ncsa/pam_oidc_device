@@ -304,7 +304,9 @@ int verify_token_metadata(const char *jwt_str, const config_t *cfg, pam_handle_t
         for (size_t i = 0; i < sizeof(dump_claims) / sizeof(dump_claims[0]); i++) {
             if (json_object_object_get_ex(payload_json, dump_claims[i], &j_claim)) {
                 /* NOSLASHESCAPE: `iss` values are URLs; without it json-c emits `\/`,
-                 * mangling the value an operator would copy into the config. */
+                 * mangling the value an operator would copy into the config. A JSON
+                 * null claim (j_claim == NULL) yields json-c's static "null" literal
+                 * in read-only memory: logged like any other value, never scrubbed. */
                 claim_repr = json_object_to_json_string_ext(j_claim, JSON_C_TO_STRING_NOSLASHESCAPE);
                 if (claim_repr != NULL) {
                     /* Emitted from LOGLEVEL_DEBUG up: iss/aud/exp/nbf are tenant/client/
@@ -312,7 +314,11 @@ int verify_token_metadata(const char *jwt_str, const config_t *cfg, pam_handle_t
                      * stay VERBOSE-only). */
                     pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_DEBUG, LOG_DEBUG, "JWT claim '%s': %s", dump_claims[i],
                                   claim_repr);
-                    secure_memzero((void *)claim_repr, strlen(claim_repr) + 1);
+                    /* j_claim guard: never scrub the static "null" literal a null claim
+                     * yields. */
+                    if (j_claim != NULL) {
+                        secure_memzero((void *)claim_repr, strlen(claim_repr) + 1);
+                    }
                 }
             }
         }

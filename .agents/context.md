@@ -1015,7 +1015,7 @@ root; dispositions verified current 2026-12-09):
 - **Security controls described by user stories?** Not in user-story form; they
   are configuration-driven behavior specified in the operator guides and
   enforced in tests (reasonable for infrastructure software).
-- **Unit/integration tests validating critical flows?** Yes — the 90-case CMocka
+- **Unit/integration tests validating critical flows?** Yes — the 92-case CMocka
   suite (claim binding, JWT claims, PKCE, Base64URL, sanitizers) and the
   9-scenario e2e sandbox driving the installed module through a real PAM stack
   against an HTTPS mock IdP; sanitizer runs are CI-enforced.

@@ -18,7 +18,7 @@ The repository is structured into single-responsibility C source files:
 * **`src/qr.c`**: Terminal QR code generator and renderer (`qr_render_verification_code`) supporting UTF-8 half-blocks and ASCII fallbacks, wrapping the provenance-pinned vendored ISO/IEC 18004 encoder in `third_party/qrcodegen/`.
 * **`src/device_flow.h`**: Internal (non-public) header shared by `pam_module.c`, `message.c`, `identity.c`, `jwt.c`, and the test suite: the `device_auth_t` session state, `token_phase_t` / `poll_sched_action_t` result enums, and the test-exported helper declarations.
 * **`include/pam_oidc_device.h`** / **`include/metadata.h`**: Public API types (`config_t`, `loglevel_t`, …) and the single source of truth for module metadata/version macros.
-* **`tests/test_suite.c`**: 90-case CMocka unit test suite featuring weak cURL transport overrides, a scripted `getpwnam_r()` override for the uid-gate lookup tests, and end-to-end QR code scanner validation.
+* **`tests/test_suite.c`**: 92-case CMocka unit test suite featuring weak cURL transport overrides, a scripted `getpwnam_r()` override for the uid-gate lookup tests, and end-to-end QR code scanner validation.
 * **`tests/qr_scan/`**: Helpers for the QR round-trip test (`qr_render_check.c` renderer harness, `art2png.py` PGM conversion).
 * **`tests/e2e/`**: Docker sandbox that installs the module and drives it through a real PAM stack against the scenario-driven HTTPS mock IdP (`run_e2e.sh`, `mock_oidc.py`, `pam_driver.c`).
 * **`tests/fuzz/`**: Opt-in clang/libFuzzer crash/UB/leak harnesses over the pure-logic functions (config parsing, claim mapping, JWT extraction/inspection, PKCE, string validators) with a checked-in seed corpus.

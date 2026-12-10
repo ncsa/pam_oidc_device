@@ -73,6 +73,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Crash (SIGSEGV in the calling process) on a JSON null-valued claim in the
+  verbose UserInfo dump and the debug JWT claim dump (`src/identity.c`,
+  `src/jwt.c`):** the new scrub-after-log hardening passed json-c's
+  serialization of a claim value to `secure_memzero()` unconditionally — but
+  json-c represents a JSON `null` claim as a NULL object and serializes it to
+  a static `"null"` literal in read-only memory. A null-valued claim (e.g. an
+  unpopulated `"email"`, common IdP output) therefore crashed the calling
+  process (sshd/sudo/login) at `loglevel = verbose` (UserInfo claim dump) or
+  at `loglevel = debug` with JWT claim inspection enabled (the iss/aud/exp/nbf
+  dump; e.g. `"aud": null`). The scrub is now guarded on the claim object
+  itself, so the `"null"` representation is still logged like any other value
+  but never wiped. Pinned by two regression tests (a null UserInfo claim at
+  verbose, a null `aud` at debug) that crashed the suite before the guard; a
+  null `aud` continues to fail the audience check closed.
+- **`make sbom` aborted with a `KeyError` when a linked library resolved to no
+  distro package version (`scripts/generate-sbom.py`):** the
+  environment-SBOM generator removed a `versionInfo` key its package entry
+  never contained, so any linked library that could not be attributed to a
+  distro package version (e.g. a hand-installed library outside the package
+  database) aborted SBOM generation — and with it `make rpm`/`make deb`, which
+  embed the SBOM — with a traceback. Such packages now simply omit
+  `versionInfo` (optional per SPDX 2.3), matching the static SBOM's
+  no-host-version convention.
 - **Provider PII no longer left unwiped by the group-claim split, the claim
   mapping, or the prompt validation (`src/identity.c`, `src/message.c`,
   `src/http.c`):** four review-found scrub gaps closed. The delimited-string
@@ -100,7 +123,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   removed `clickable_url = auto` resolution (a leftover from the auto-mode
   removal); the `{expiry}` example now shows the compact units the renderer
   actually produces ("45s", "15m", "1h 5m" — not "15 minutes"); the developer
-  review guide's test count is corrected to 90; and the README quickstart
+  review guide's test count is corrected to 92; and the README quickstart
   says "four required provider settings (`client_id` plus the
   device-authorization, token, and userinfo endpoints)" instead of the
   incorrect "four required provider endpoints".

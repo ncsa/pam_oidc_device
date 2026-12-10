@@ -730,8 +730,11 @@ int verify_userinfo_identity(pam_handle_t *pamh, const config_t *cfg, loglevel_t
              * arrays/objects compacted, JSON null as "null"). It is a json-c-owned
              * serialization cache — NOT a tree string leaf, so secure_zero_json_tree()
              * does not zero it — so it is secure_memzero()'d right after the log line.
-             * NULL only on serializer allocation failure. NOSLASHESCAPE keeps `/`
-             * unescaped so URL/URN-style values are copy-paste safe. */
+             * value_repr is NULL only on serializer allocation failure; a JSON null claim
+             * (it.val == NULL) instead yields json-c's static "null" literal in read-only
+             * memory, which is logged like any other value but never scrubbed.
+             * NOSLASHESCAPE keeps `/` unescaped so URL/URN-style values are copy-paste
+             * safe. */
             const char *value_repr = json_object_to_json_string_ext(it.val, JSON_C_TO_STRING_NOSLASHESCAPE);
             const char *value = value_repr ? value_repr : "(unserializable)";
             if (name_safe) {
@@ -740,7 +743,8 @@ int verify_userinfo_identity(pam_handle_t *pamh, const config_t *cfg, loglevel_t
                 pam_oauth_log(pamh, loglevel, LOGLEVEL_VERBOSE, LOG_DEBUG,
                               "UserInfo claim (name contains non-printable bytes; withheld): %s", value);
             }
-            if (value_repr != NULL) {
+            /* it.val guard: never scrub the static "null" literal a null claim yields. */
+            if (it.val != NULL && value_repr != NULL) {
                 secure_memzero((void *)value_repr, strlen(value_repr) + 1);
             }
             claims_left--;

@@ -950,6 +950,51 @@ static void test_jwt_claim_dump_debug_and_above(void **state) {
 }
 
 /**
+ * @brief Regression test: a JSON null-valued JWT claim must not crash the DEBUG dump.
+ *
+ * json-c represents a JSON null claim value as a NULL object pointer:
+ * json_object_object_get_ex() reports the key as found while leaving the out
+ * parameter NULL, and json_object_to_json_string_ext(NULL, ...) returns json-c's
+ * static "null" literal in read-only memory. The DEBUG claim dump logs that
+ * representation like any other value but must never hand it to
+ * secure_memzero() — before the guard on the claim pointer was added, the scrub
+ * wrote to .rodata and crashed the calling process (SIGSEGV). A null `aud` must
+ * additionally fail the audience check closed (no candidate can match NULL).
+ *
+ * @param[in,out] state CMocka test state context (unused).
+ */
+static void test_jwt_claim_dump_null_claim(void **state) {
+    (void)state;
+    static struct pam_conv test_pam_conv = {test_pam_noop_conv, NULL};
+    pam_handle_t *pamh = NULL;
+    assert_int_equal(pam_start("pam_oidc_device_test", "probeuser", &test_pam_conv, &pamh), PAM_SUCCESS);
+    assert_non_null(pamh);
+
+    config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    strncpy(cfg.issuer, "https://sts.windows.net/tenant/", sizeof(cfg.issuer) - 1);
+    strncpy(cfg.audience, "00000003-0000-0000-c000-000000000000", sizeof(cfg.audience) - 1);
+    cfg.clock_skew_leeway = 60;
+    cfg.loglevel = LOGLEVEL_DEBUG;
+
+    /* Payload: {"iss":"https://sts.windows.net/tenant/","aud":null,"exp":2524608000} */
+    const char *null_aud_jwt =
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+        "eyJpc3MiOiJodHRwczovL3N0cy53aW5kb3dzLm5ldC90ZW5hbnQvIiwiYXVkIjpudWxsLCJleHAiOjI1MjQ2MDgwMDB9.sig";
+
+    /* DEBUG: the null claim is dumped as json-c's "null" representation (pre-fix:
+     * SIGSEGV scrubbing the static literal) and the audience check fails closed. */
+    reset_captured_syslog_ring();
+    g_captured_syslog_calls = 0;
+    assert_int_equal(verify_token_metadata(null_aud_jwt, &cfg, pamh), -1);
+    assert_true(captured_syslog_contains("JWT claim 'iss': \"https://sts.windows.net/tenant/\""));
+    assert_true(captured_syslog_contains("JWT claim 'aud': null"));
+    assert_true(captured_syslog_contains("JWT claim 'exp': 2524608000"));
+
+    assert_int_equal(pam_end(pamh, PAM_SUCCESS), PAM_SUCCESS);
+}
+
+/**
  * @brief Unit test verifying the fail-closed iss/aud policy when verify_jwt_claims
  *        is enabled without a configured issuer or audience.
  *
@@ -3226,6 +3271,51 @@ static void test_verify_userinfo_identity_verbose_claim_dump(void **state) {
 }
 
 /**
+ * @brief Regression test: a JSON null-valued UserInfo claim must not crash the VERBOSE dump.
+ *
+ * json-c represents a JSON null claim value as a NULL object pointer, and
+ * json_object_to_json_string_ext(NULL, ...) returns json-c's static "null"
+ * literal in read-only memory. The VERBOSE claim listing logs that
+ * representation like any other value but must never hand it to
+ * secure_memzero() — before the guard on the claim pointer was added, the
+ * scrub wrote to .rodata and crashed the calling process (SIGSEGV). Null-valued
+ * claims are common IdP output (absent optional attributes serialize as JSON
+ * null, e.g. an unpopulated "email").
+ *
+ * @param[in,out] state CMocka test state context (unused).
+ */
+static void test_verify_userinfo_identity_null_claim_verbose_dump(void **state) {
+    (void)state;
+    static struct pam_conv test_pam_conv = {test_pam_noop_conv, NULL};
+    pam_handle_t *pamh = NULL;
+    assert_int_equal(pam_start("pam_oidc_device_test", "probeuser", &test_pam_conv, &pamh), PAM_SUCCESS);
+    assert_non_null(pamh);
+
+    config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.case_sensitive = 1;
+    cfg.loglevel = LOGLEVEL_VERBOSE;
+    (void)copy_checked(cfg.claim_field, sizeof(cfg.claim_field), "preferred_username");
+    (void)copy_checked(cfg.claim_regex, sizeof(cfg.claim_regex), "^([a-z]+)$");
+    cfg.claim_capture_group = 1;
+
+    /* "email": null — null-valued claims are common IdP output. */
+    struct json_object *uinfo = json_tokener_parse("{\"preferred_username\":\"alice\",\"email\":null}");
+    assert_non_null(uinfo);
+
+    /* VERBOSE: the null claim is dumped as json-c's "null" representation (pre-fix:
+     * SIGSEGV scrubbing the static literal) and the identity check still succeeds. */
+    reset_captured_syslog_ring();
+    g_captured_syslog_calls = 0;
+    assert_int_equal(verify_userinfo_identity(pamh, &cfg, LOGLEVEL_VERBOSE, "alice", uinfo, 123, NULL), PAM_SUCCESS);
+    assert_true(captured_syslog_contains("UserInfo claim 'preferred_username': \"alice\""));
+    assert_true(captured_syslog_contains("UserInfo claim 'email': null"));
+
+    json_object_put(uinfo);
+    assert_int_equal(pam_end(pamh, PAM_SUCCESS), PAM_SUCCESS);
+}
+
+/**
  * @brief Initializes a config_t with the same defaults load_config() applies before parsing.
  *
  * parse_config_file() only writes keys present in the stream, so tests that assert on
@@ -4903,6 +4993,7 @@ int main(void) {
         cmocka_unit_test(test_jwt_expired_token),
         cmocka_unit_test(test_jwt_mismatch_claims),
         cmocka_unit_test(test_jwt_claim_dump_debug_and_above),
+        cmocka_unit_test(test_jwt_claim_dump_null_claim),
         cmocka_unit_test(test_jwt_unconfigured_binding_fail_closed),
         cmocka_unit_test(test_jwt_audience_array),
         cmocka_unit_test(test_jwt_audience_comma_bearing_value),
@@ -4930,6 +5021,7 @@ int main(void) {
         cmocka_unit_test(test_verify_group_membership_deny_only_fail_closed),
         cmocka_unit_test(test_verify_group_membership_verbose_claim_log),
         cmocka_unit_test(test_verify_userinfo_identity_verbose_claim_dump),
+        cmocka_unit_test(test_verify_userinfo_identity_null_claim_verbose_dump),
         cmocka_unit_test(test_verify_group_membership_delimiter),
         cmocka_unit_test(test_parse_config_file_minimal_valid),
         cmocka_unit_test(test_parse_config_file_claim_regex_required),

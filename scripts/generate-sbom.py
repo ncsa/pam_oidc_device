@@ -361,9 +361,7 @@ def generate_env(meta, pins, module_path, output):
                         "host; version is specific to that host's "
                         "distribution."),
         }
-        if ver == "NOASSERTION":
-            entry.pop("versionInfo")
-        else:
+        if ver != "NOASSERTION":
             entry["versionInfo"] = ver
         lib_pkgs.append(entry)
         by_name[name] = entry
