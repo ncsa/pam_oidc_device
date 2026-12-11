@@ -862,9 +862,14 @@ int parse_config_file(FILE *fp, config_t *cfg, pam_handle_t *pamh) {
         return -1;
     }
 
-    /* Load-time PKCE advisories (emitted once per load, not per authentication attempt). */
+    /* Load-time PKCE advisories (emitted once per load, not per authentication attempt).
+     * The explicit `use_pkce = true` reminder is configuration guidance, not an operational
+     * event, so it is gated at DEBUG: a PAM stack loads the config once per login, and at the
+     * default loglevel = info the reminder would otherwise repeat on every authentication.
+     * It surfaces only at loglevel = debug/verbose, where operators auditing their
+     * configuration can still see it. */
     if (cfg->use_pkce == 1) {
-        pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_INFO, LOG_INFO,
+        pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_DEBUG, LOG_DEBUG,
                       "use_pkce = true: device-flow PKCE is provider-specific; confirm your provider "
                       "accepts code_challenge on the device-authorization endpoint (see "
                       "examples/README.md). Providers without device-flow PKCE support reject the "

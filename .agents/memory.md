@@ -207,6 +207,14 @@
 
 ## Interaction Log (newest first)
 
+### 2026-12-10 — `use_pkce = true` load-time advisory demoted from INFO to DEBUG (user request; per-login syslog noise)
+
+- **Task:** User asked why the "use_pkce = true: device-flow PKCE is provider-specific…" advisory appeared in syslog on every sshd login. Explained: it is the intentional load-time config advisory (`src/config.c`, load-time PKCE advisories block), gated at `LOGLEVEL_INFO` with default `loglevel = info`, and a PAM stack loads the config once per authentication — so "once per load" repeats per login. It signals no PKCE problem (failures log separate `LOG_ERR` lines). User then directed: log it only at loglevels above info.
+- **Decisions & Rationale:** Gated the advisory at `LOGLEVEL_DEBUG` (gate: emit iff `cfg_level >= msg_level`; scale `none(0) < error(1) < info(2) < debug(3) < verbose(4)`) so it surfaces only at `loglevel = debug/verbose`; syslog priority moved `LOG_INFO` → `LOG_DEBUG`, matching the codebase-wide `LOGLEVEL_DEBUG`↔`LOG_DEBUG` pairing (every other debug-gated call site pairs them). Rationale comment added at the site. Sibling `discovery_endpoint`-without-`auto` INFO notice left untouched (user scoped the request to "this PKCE warning"); `auto`-mode discovery-decision logging and all PKCE failure errors unchanged. CHANGELOG: reopened the dev-cycle convention with a fresh `## [Unreleased]` → `### Changed` entry (0.3.8 is released; the 3bbe14c post-release fix had amended [0.3.8] instead).
+- **No test/doc changes needed:** no unit test pins the advisory's level (suite runs with `pamh = NULL` → `pam_oauth_log` never logs); e2e sandbox runs `loglevel=debug` in both `pam.d-e2e` and `pam_oidc_device.e2e.conf`, so the advisory still emits there and nothing greps that line; `threat-model.md` and the shipped config's loglevel comments describe levels generically.
+- **Verification:** Full CI mirror in pamed-review (gates via `/tmp/gates.log` markers per host recipe): gcc + clang zero-warning builds, CMocka **92/92 ×3** (incl. `make test-sanitize` ASan+UBSan+LSan), `clang-tidy src/*.c -- -Iinclude -D_GNU_SOURCE` exit 0 with 0 errors, container clang-format 18 `--dry-run -Werror` clean (authoritative version per memory.local.md; host 19.1.7 also clean).
+- **Follow-ups / Open Items:** commit/push is the user's call; deploying to affected hosts (e.g. cc-login7) requires rebuild + package install there. Optional follow-up if desired: demote the sibling INFO `discovery_endpoint`-without-`auto` notice the same way.
+
 ### 2026-12-09 — Review-fix round: null-claim SIGSEGV guards + SBOM KeyError fix (both confirmed bugs from the d4cfb5e deep review)
 
 - **Task:** User approved fixing the two confirmed bugs from the squashed-v0.3.8 deep review before merge: (1) the null-claim SIGSEGV in the new json-c serialization scrubs, (2) the `generate-sbom.py` `versionInfo` KeyError. Plus regression tests that crash pre-fix and pass post-fix.

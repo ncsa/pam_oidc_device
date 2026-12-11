@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Load-time `use_pkce = true` advisory demoted from INFO to DEBUG
+  (`src/config.c`):** the "confirm your provider accepts device-flow PKCE"
+  reminder was emitted at the default `loglevel = info` on every config load —
+  and a PAM stack loads the config once per login, so it repeated on every
+  authentication even when PKCE was working fine. The reminder is configuration
+  guidance rather than an operational event, so it now surfaces only at
+  `loglevel = debug` or `verbose` (syslog priority `LOG_DEBUG`, matching the
+  module's other debug-gated lines). Actual PKCE failures, `auto`-mode
+  discovery-decision logging, and the sibling `discovery_endpoint`-without-`auto`
+  notice are unchanged.
+
 ## [0.3.8] - 2026-12-09
 
 ### Added
