@@ -40,7 +40,7 @@
 
 ## 1. Project Overview & Architecture
 
-- **Project identity:** `pam_oidc_device` (v0.3.7, see `include/metadata.h`) is a Linux Pluggable
+- **Project identity:** `pam_oidc_device` (v0.3.8, see `include/metadata.h`) is a Linux Pluggable
   Authentication Module (PAM) written in C.
 - **Core purpose:** out-of-band user authentication via the OAuth 2.0 Device Authorization Grant
   (RFC 8628) and OpenID Connect (OIDC), extended with PKCE (RFC 7636).
@@ -71,7 +71,7 @@
   - `config/pam_oidc_device.conf` — sample/documented configuration.
   - `docs/` — operator documentation (getting started, testing, access control,
     JWT validation, threat model, packaging); `docs/developer/` — developer
-    review guide and roadmap; `examples/` —
+    review guide, SDLC lifecycle map, and roadmap; `examples/` —
     provider-specific config examples (CILogon, Entra ID, Keycloak).
   - `scripts/lint.sh` — the CI-mirrored lint gate (single source of truth behind `make lint`).
   - `packaging/` — RPM spec (`pam_oidc_device.spec`, EL + SUSE `Requires:`/`BuildRequires:`
@@ -224,6 +224,12 @@ predicting CI.
       debhelper; module lands in `/lib/<multiarch>/security`, config as a `0600` conffile)
       on **Debian 13** and **Ubuntu 26.04 LTS**. Needs `dpkg-dev` + build deps on a
       Debian/Ubuntu host.
+    - SBOM in both payloads: the spec's `%install` / `packaging/build-deb.sh`
+      embed the environment-specific SPDX SBOM (`SBOM.spdx.json` under the
+      package doc directory), and the job runs `make sbom` per distro — before
+      packaging, because the package targets start with `clean` and would wipe
+      `build/` — uploading each as a `sbom-<slug>` artifact; the verify steps
+      check the embedded copy.
     ```bash
     make rpm   # EL/SUSE
     make deb   # Debian/Ubuntu
@@ -241,7 +247,7 @@ predicting CI.
     any indexed package with an off-allowlist license. The GraphQL `dependencyGraph` field is
     feature-gated per account, so the job falls back to the public REST `dependencies`
     endpoint when that field is absent from the served schema; a REST 404 (feature off /
-    private repo / no indexed data — the current state for this repo) yields a clean INFO
+    no indexed data — the current state for this repo, made public 2026-11-24) yields a clean INFO
     no-op, while any other query failure hard-fails (a no-op today for this pure-C project;
     it activates automatically once GitHub indexes a recognized manifest):
     ```bash
@@ -260,7 +266,10 @@ Do not mark a task as completed unless every gate CI enforces exits cleanly with
   stack against the in-repo HTTPS mock OIDC provider; locally: `make sandbox`),
 - `make rpm` on EL8/EL9/EL10 **and** openSUSE Leap 16.0, plus `make deb` on Debian 13 +
   Ubuntu 26.04 LTS (all the `distro-build` jobs in `.github/workflows/distro-build.yml`),
-- the `license-audit` workflow (`make check-licenses` + the GitHub dependency-graph audit).
+- the `license-audit` workflow (`make check-licenses` + the GitHub dependency-graph audit),
+- the `security-scan` workflow's `script-selftest` job on PRs that touch the scan tooling
+  (`scripts/summarize-trivy-report.py` or its `scripts/fixtures/` fixtures; the monthly
+  six-image Trivy scan itself is a scheduled maintenance signal, not a per-PR gate).
 
 `make sanitize` is *not* a CI gate and must not be reported as one.
 
@@ -394,13 +403,14 @@ The rules in this section are **non-negotiable** for any code you write or revie
   carrying valid https:// URIs are the only other non-printable bytes tolerated — stripped and
   re-validated by `strip_osc8_hyperlinks()` before the line check; everything else must be
   printable ASCII).
-- `[prompt] clickable_url` defaults to `false` (0 — the OSC 8 decoration is opt-in). The
-  tri-state sentinel 2 (`auto`, like `use_pkce`) is available and resolves via
-  `terminal_supports_osc8()` from the PAM session environment (`TERM_PROGRAM`
-  allow-list: iTerm.app/WezTerm/kitty/Alacritty/foot/WindowsTerminal; `VTE_VERSION` >= 5800)
-  BEFORE rendering — safe direction only: unknown terminals get the plain URL, and the value can
-  at most reproduce explicit `true` (the link target is always the provider's own validated
-  https URL; the rendered-prompt safety check applies regardless).
+- `[prompt] clickable_url` is a plain boolean (`false` default — the OSC 8 decoration is
+  opt-in; `true` wraps the URLs, recommended only where every client terminal is known to
+  implement OSC 8). There is deliberately **no automatic terminal detection**: terminal
+  env vars never reach the PAM environment during login (OpenSSH delivers client-sent
+  variables post-auth to the shell environment; the PAM env does not inherit the process
+  env), so the former `auto` mode could never activate and was removed. The link target
+  is always the provider's own validated https URL, and the rendered-prompt safety check
+  applies regardless.
 - Ensure cURL global state is initialized thread-safely via `pthread_once`.
 
 ### 4.4 Timing & timeouts
@@ -554,7 +564,7 @@ AI-assisted work on this repo — **not** a user-facing changelog (that is `CHAN
 - **Guide navigation & link labels (WCAG 2.4.4 / 2.4.5):** every long guide
   (4+ H2 sections: `docs/getting-started.md`, `docs/testing.md`,
   `docs/jwt-validation.md`, `docs/access-control.md`, `docs/threat-model.md`,
-  `docs/device-flow.md`)
+  `docs/device-flow.md`, `docs/developer/sdlc.md`)
   begins with a `## Table of Contents` in the threat-model format; link labels
   are descriptive and context-unique (no bare-URL labels, no repeated
   unanchored link text); prose uses words, not symbols — no `≠` and no inline
@@ -591,7 +601,8 @@ AI-assisted work on this repo — **not** a user-facing changelog (that is `CHAN
 **Project documents:** `README.md`, `CONTRIBUTING.md`, `SECURITY.md`,
 `CHANGELOG.md`, `docs/` (getting started, testing, access control, JWT
 validation, threat model, packaging), `docs/developer/review.md` (developer
-review guide), `docs/developer/roadmap.md`, `examples/README.md` (provider
+review guide), `docs/developer/sdlc.md` (SDLC lifecycle map — the release
+process), `docs/developer/roadmap.md`, `examples/README.md` (provider
 integration examples & discovery).
 
 ### 9.1 OAuth 2.0 Device Authorization Grant (RFC 8628) — Vendor & Implementation Reference
@@ -733,7 +744,8 @@ federations, reference PAM implementations, and cross-vendor behavioral variance
 When performing comprehensive reviews, pull-request audits, or pre-release verification on the
 `pam_oidc_device` repository, execute the appropriate structured pass(es) below. Each pass
 states **when to run** it and provides an **agent review prompt** with focus areas and the
-expected deliverable.
+expected deliverable. Section 10.5 is not a pass but the external question baseline (University
+of Illinois Technology Services doc 106153) used to answer formal code-review requests.
 
 ### 10.1 Security & Defensive Engineering Audit Pass
 
@@ -751,7 +763,10 @@ configuration parsing for vulnerability vectors and defensive coding flaws.
 >    manually confirm the paired scrub: the lexical gate (`make check-scrub`) only recognizes
 >    bare-identifier, `*handle`, and `&handle` argument forms — releases through array indexing
 >    or temporaries, and allowlisted non-sensitive trees (`JSON_PII_ALLOWLIST`), are out of its
->    scope. Audit stack and heap bounds checking: inspect `snprintf`, `memcpy`, `realloc`, and
+>    scope — and its S4 rule only recognizes single-line
+>    `identifier = json_object_to_json_string_ext(...)` captures, so multi-line assignments and
+>    struct-field/indirect captures (`ctx->repr = ...`) must be audited by hand. Audit stack and
+>    heap bounds checking: inspect `snprintf`, `memcpy`, `realloc`, and
 >    fixed-capacity form field arrays (`DEVICE_FORM_MAX_FIELDS`, `TOKEN_FORM_MAX_FIELDS`) for
 >    integer wrap-around or truncation risks.
 > 2. **POSIX & system hardening:** Validate file-descriptor and race-condition defenses during
@@ -853,3 +868,249 @@ coverage, and documentation accuracy.
 >
 > Provide structural refactoring suggestions, documentation corrections, and specific test cases
 > to improve repository coverage and readability.
+
+### 10.5 Code Risk Discussion Question Baseline
+
+**When to run:** a code review is requested through the University of Illinois
+Cybersecurity team (requests go to securitysupport@illinois.edu; the team opens
+by discussing these questions with the lead/senior developers who contributed to
+the code), or a pre-release or audit pass needs the OWASP A01–A10:2025 risk
+perspective.
+
+**Source:** "Cybersecurity, Code Risk Discussion Questions"
+(https://answers.uillinois.edu/illinois/106153, created 2020-09-24, updated
+2026-10-02; questions inspired by the OWASP Top Ten). Re-verified against the
+page 2026-12-09. The answers live on in the sources named below, and the question
+baseline is preserved here so reviews answer from current sources.
+
+**Framing — do not re-derive:** `pam_oidc_device` is a native C PAM module, not
+a web application. It runs inside the PAM stack of the host process (`sshd`,
+`sudo`, `login`), makes outbound-only HTTPS requests to endpoints fixed in the
+root-owned config, and serves no HTTP endpoints, has no database, and renders no
+HTML. The web-specific questions (XSS, application-layer SSRF, ORM
+parametrization, browser security headers, insecure deserialization of client
+data) are **not applicable**; their equivalents are covered under the applicable
+categories below. The two external input sources are the root-owned config file
+(trusted after integrity checks) and IdP responses (JSON); the interactive user
+supplies only a single Enter keystroke — there is no free-text input channel.
+
+**Applicable questions and where each answer lives** (paths relative to repo
+root; dispositions verified current 2026-12-09):
+
+*Broken Access Control / Identification & Authentication (A01/A07:2025)*
+
+- **What does your application use for authentication?** The module IS the
+  mechanism: the RFC 8628 device flow against the OIDC IdP, with no password
+  prompting. The JWT signature is intentionally NOT verified locally (claims-only
+  inspection) — the documented trust model is in `docs/threat-model.md` §5 and
+  `SECURITY.md`.
+- **What does your application use for authorization?** Layered, all evaluated
+  before the login completes: pre-flight local `allow_users`/`deny_users`;
+  mandatory `claim_regex` identity binding (no default — a missing regex fails
+  config); optional group/role claims; JWT `iss`/`aud`/`exp`/`nbf` inspection;
+  PAM `required`/`requisite` fail-closed semantics. Details:
+  `docs/access-control.md`, `docs/jwt-validation.md`, README Step 4 warning.
+- **After how long does each user session expire?** No sessions are granted —
+  the module returns a PAM status and exits. The flow is bounded by
+  `max_poll_seconds` (default 120 s, range 10–3600, capped below SSH
+  `LoginGraceTime`); any resulting session belongs to the calling service.
+- **Are the authentication and authorization mechanisms applied to every
+  resource?** One resource (entry into the PAM auth stack), one code path
+  (`pam_sm_authenticate`) — no per-endpoint variance to drift; contacted
+  endpoints are fixed in the root-owned config.
+- **Can an outside actor trick a user into triggering a sensitive action?**
+  Device-code phishing is the known variant: residual risk with mitigations
+  (prompt context, PKCE binding, strict claim-to-local-user binding) in
+  `docs/threat-model.md` §8; README states the device flow is not MFA by itself.
+- **Are sensitive actions reversible? Are they logged?** No state is created or
+  stored (a granted login ends via the host's session management). Every attempt
+  logs to syslog `LOG_AUTHPRIV` under the `pam_oidc_device(<service>:auth):`
+  prefix; `loglevel = verbose` additionally writes provider claims (PII) —
+  operator warning in `docs/getting-started.md` §7.
+
+*Security Misconfiguration (A02:2025)*
+
+- **Where is the application hosted, and who maintains the server?** No hosted
+  component: the project distributes source only (public repo since 2026-11-24;
+  no binaries or package repositories published). Operators build and maintain
+  on their own hosts; CI distro jobs validate the packaging path only.
+- **Are the server administrators aware of best practices?** The repo equips
+  them: hardening steps and alert recipes (`docs/getting-started.md` §4, §8),
+  the threat model, and the pre-release warning against un-audited production
+  deployment. Deployment training is outside the project's control.
+
+*Software Supply Chain Failures (A03:2025)*
+
+- **How are versions of external components tracked?** Runtime deps are
+  distro-packaged, declared per-distro in `packaging/pam_oidc_device.spec`
+  (`Requires:` branches), cross-declared in `THIRD_PARTY_NOTICES.md` and checked
+  by `make check-licenses`; the single vendored component
+  (`third_party/qrcodegen`, MIT) carries a provenance pin plus the vendor-drift
+  audit; GitHub Actions are SHA-pinned and Dependabot-managed; releases use the
+  five-source synced version bump (`docs/developer/sdlc.md` §5).
+- **What processes update external components in the life cycle?** System
+  libraries are intentionally consumed from the distribution (inheriting its
+  security channel; the module never bundles crypto); re-vendoring is a
+  deliberate documented procedure; a monthly Trivy scan of the six distro build
+  images gates on CRITICAL-with-fixes (`.github/workflows/security-scan.yml`).
+- **Dependabot security alerts configured?** Yes (`.github/dependabot.yml`,
+  `github-actions` ecosystem weekly — the only surface for this pure-C project;
+  the dependency-graph audit activates automatically if a manifest ever appears).
+- **Are End-Of-Life dates documented, based on known dependencies?** Yes —
+  `docs/packaging.md` (supported-distribution EOL table + Upstream Dependency
+  Horizons, including the OpenSSL 3.5 LTS watch item) and the README
+  End-of-Life & Support section. The module bundles no libraries, so the distro
+  horizons are the dependency EOL horizon.
+
+*Cryptographic Failures (A04:2025)*
+
+- **Is any data transmitted in clear text?** No — HTTPS enforced twice: at
+  config load (`is_valid_https_url`) and at transport (cURL protocol allow-list
+  pinned to HTTPS, redirects disabled, `src/http.c`).
+- **Old or weak cryptographic algorithms?** TLS pinned to a ≥ 1.2 minimum on
+  every request (including the proxy leg); PKCE uses S256; no custom primitives.
+- **Key management (default keys / weak or reused keys / rotation)?** The module
+  uses no keys of its own; the optional `client_secret` is operator-provisioned
+  in the root-only config (read fresh each attempt, so rotation needs no module
+  action); the PKCE verifier is high-entropy and single-use.
+- **Client verifies the server certificate?** Unconditionally:
+  `CURLOPT_SSL_VERIFYPEER=1` / `CURLOPT_SSL_VERIFYHOST=2`, including the proxy
+  leg, and not disableable by any option.
+- **Sensitive information stored?** Nothing persistent: secrets (client secret,
+  device code, tokens, decoded JSON fields) exist only in process RAM for one
+  attempt and are scrubbed before free (mechanically enforced by
+  `make check-scrub`). The one deliberate exception is operator-chosen:
+  `loglevel = verbose` writes claims to syslog (documented, warned, off by
+  default).
+- **Custom encryption?** None — all crypto delegates to libcurl/OpenSSL; the
+  only custom code is Base64URL decoding for claims inspection (unit-tested).
+  Quantum (harvest-now-decrypt-later) assessment with a revisit trigger:
+  `docs/threat-model.md` §10.
+
+*Injection (A05:2025)*
+
+- **Database parametrization / connectors / ORM questions?** Not applicable —
+  no database, no SQL (gate-verified by the static-analysis suite). The nearest
+  analogues, all covered: bounded form-field composition
+  (`DEVICE_FORM_MAX_FIELDS`, `TOKEN_FORM_MAX_FIELDS`), `MAX_HTTP_RESPONSE_SIZE`
+  cap, config numeric range validation, integer-overflow-guarded size arithmetic.
+- **XSS: input sources / validation / sanitization?** No HTML output, so classic
+  XSS does not apply; the equivalent terminal-injection threat is mitigated and
+  documented (`docs/threat-model.md` §1): every terminal-bound provider value is
+  re-validated at render time (`is_safe_user_code`, `is_safe_terminal_string`,
+  `strip_osc8_hyperlinks`), and log output is C-escaped at emit so untrusted
+  bytes cannot forge syslog records.
+
+*Insecure Design (A06:2025)*
+
+- **Is the SDLC documented?** Yes — `docs/developer/sdlc.md` (pointer-first
+  lifecycle map with the verification gate matrix and release process).
+- **Library of secure design patterns / paved road?** Within the niche:
+  centralized transport (`src/http.c`), shared secret-scrub helpers, shared
+  terminal-output validators, monotonic-clock timing helpers — mechanically
+  enforced where possible (`make check-scrub`). No cross-project pattern library.
+- **Threat models documented for critical flows?** Yes — `docs/threat-model.md`
+  (trust boundaries, threat matrix, ten mitigation deep-dives, out-of-scope
+  assumptions) plus its dated Reassessment Record (the "assessment" element).
+- **Security controls described by user stories?** Not in user-story form; they
+  are configuration-driven behavior specified in the operator guides and
+  enforced in tests (reasonable for infrastructure software).
+- **Unit/integration tests validating critical flows?** Yes — the 92-case CMocka
+  suite (claim binding, JWT claims, PKCE, Base64URL, sanitizers) and the
+  9-scenario e2e sandbox driving the installed module through a real PAM stack
+  against an HTTPS mock IdP; sanitizer runs are CI-enforced.
+- **Use-cases and misuse-cases compiled?** Effectively via the threat model
+  (each deep-dive pairs a misuse with its mitigation and test coverage); formal
+  per-tier lists are not separately compiled.
+- **Resource consumption limited?** Polling honors the provider `interval` with
+  mandatory +5 s on `slow_down` (RFC 8628 §3.5), exponential backoff on
+  transients, a hard `max_poll_seconds` ceiling, and a capped response size;
+  host-level throttling is delegated to the operator (`docs/getting-started.md`
+  §4).
+
+*Software Data Integrity Failures (A08:2025)*
+
+- **Digital signatures / source-and-integrity verification?** Source-only
+  distribution: no signed binary artifacts exist; releases are annotated Git
+  tags (consumer integrity rests on Git provenance; `SECURITY.md`'s incident
+  response covers key compromise if signing is ever introduced). Runtime:
+  config integrity via `O_NOFOLLOW` + regular-file + `root:root` + `0600`/`0640`
+  checks; IdP data integrity via TLS; JWT signatures intentionally not verified
+  locally (documented trust decision, A04 above). CI-built RPM/DEB artifacts are
+  currently unsigned (noted in `SECURITY.md`).
+- **Trusted repositories / internal repository?** No package-manager ecosystems;
+  dependencies come from official distribution repositories; upstream is public
+  GitHub (`ncsa/pam_oidc_device`); the dependency-graph audit queries it (clean
+  no-op while no manifest exists).
+- **Dependency vetting process documented?** In effect yes:
+  `THIRD_PARTY_NOTICES.md` (licensing/provenance/deviations) + `make
+  check-licenses` (license text, attribution, provenance pin, no copyleft in
+  `third_party/`, every spec `Requires:` declared) + the license/vendor audit
+  workflows.
+- **Automated vulnerability checks in the pipeline?** Partially, strengthened
+  2026-12-08: monthly Trivy scan (CRITICAL-with-fixes gates; HIGH report-only)
+  plus license/dependency-graph/vendor-drift audits. Deliberately not gated:
+  unfixed distro CVEs (operator host-update channel) and CPE scanning of
+  deployed host stacks (out of scope for source-only).
+- **Established review process for changes?** Yes: PR review with CI enforcement
+  on every push/PR, the pre-commit lint hook, the contributor quality bar
+  (section 8 above), and branch protection (configured 2026-12-08: required
+  reviews + passing status checks).
+- **How is the CI/CD pipeline protected?** Workflows live in the repo and cannot
+  change without passing the same PR review; every job carries least-privilege
+  `permissions: contents: read`; actions are SHA-pinned (Dependabot-current); no
+  workflow needs secrets; scheduled-only jobs are deliberately excluded from
+  required checks.
+- **Insecure deserialization?** Not applicable (no serialized client state).
+  Closest analogues: IdP JSON parsed by json-c (never code-evaluated); JWT
+  payloads Base64URL-decoded and claims-inspected; device-code replay bound by
+  single-use semantics plus PKCE.
+
+*Security Logging and Monitoring Failures (A09:2025)*
+
+- **Are all security events logged?** Yes within the module's scope: every
+  authentication attempt (success, user rejection, claim mismatch, access-control
+  denial, config errors, transport failures, timeout) logs to syslog
+  `LOG_AUTHPRIV`. The source's security-event list maps to: auth success/failure,
+  access-control denials, claim-verification failures, config-load integrity
+  failures; the module creates no profile data and grants no privilege beyond the
+  login itself.
+- **Log retention?** Host syslog/journal policy — operator responsibility.
+- **Sensitive transactions audited?** Via the syslog trail
+  (`journalctl -u sshd | grep pam_oidc_device`), keyed to local user and PAM
+  service; secrets are never logged (scrub discipline + C-escaped emit).
+- **Automated alerts?** The module ships none (it is a library, not a daemon);
+  operator-ready recipes and example alert rules are in
+  `docs/getting-started.md` §8 (failure bursts, decline bursts, claim-mapping
+  mismatches, config-integrity failures, endpoint error bursts — each mapped to
+  exact log phrases).
+- **Documented incident response plan?** Yes — `SECURITY.md` covers the
+  vulnerability-disclosure procedure (University of Illinois Cybersecurity
+  Vulnerability Disclosure program, securitysupport@illinois.edu) and an
+  incident-response checklist for module/repository/release-channel compromise,
+  written for the source-only distribution model.
+
+*Mishandling of Exceptional Conditions (A10:2025)*
+
+- **Unhandled failures present an acceptable user message?** C has no
+  exceptions, but the equivalent is enforced: every failure path returns a proper
+  `pam_status_t`, and failed attempts deliver a plain-text, actionable notice
+  through the PAM conversation (`notify_user_failure()`, `src/message.c`) —
+  user-facing messages are deliberately generic; detailed causes stay in the
+  audit log only (a repo rule, section 8 above). The module is fail-closed by
+  design.
+- **Stack traces / detailed errors reach only trusted maintainers?** Yes:
+  detailed causes go to the audit log (root-readable syslog) only.
+- **Every un-handled failure results in a log entry?** Yes — error conditions
+  log on every failure path; even a failed log render emits a static marker
+  rather than dropping silently.
+- **In-progress changes roll back on unrecovered failure?** No persistent
+  transactions exist (stateless across attempts); the equivalent discipline is
+  `goto cleanup` releasing every resource on all exit paths (sanitizer/LSan
+  enforced) with sensitive buffers scrubbed.
+- **Mechanisms tested each release?** Yes — CMocka suite, ASan/UBSan/LSan runs,
+  and the e2e sandbox's failure scenarios (denial, mismatch, timeout, malformed
+  responses) run in CI on every push/PR and are merge-blocking since 2026-12-08.
+- **DevOps log-review/alert training?** Operator-side; the project's
+  contribution is documentation (log-review recipes including high-volume
+  patterns, and the alert-rule table in `docs/getting-started.md` §8).

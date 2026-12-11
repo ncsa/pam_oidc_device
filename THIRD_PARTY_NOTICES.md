@@ -5,8 +5,11 @@
 a small set of well-known system libraries. This file is the **authoritative record** of every
 third-party component, its license, its provenance, and how license compliance is verified.
 
-The [README](README.md#third-party-components) carries a high-level summary; the
-detail lives here. Compliance is enforced mechanically — see
+The [README](README.md#third-party-components--licenses) carries a high-level summary; the
+detail lives here. A machine-readable [SPDX 2.3 SBOM](SBOM.spdx.json) is maintained at the
+repository root (regenerate with `make sbom-static`; see the
+[packaging guide](docs/packaging.md#software-bill-of-materials-sbom)). Compliance is enforced
+mechanically — see
 [Compliance enforcement](#compliance-enforcement) and `scripts/check-licenses.sh`
 (CI: `.github/workflows/license-audit.yml`).
 
@@ -50,7 +53,7 @@ detail lives here. Compliance is enforced mechanically — see
 * **Provenance:** vendored from pinned upstream revisions
   (https://github.com/nayuki/QR-Code-generator, `c/qrcodegen.c` @
   `8329a7108fc22be3e1eec0a9f9318978579e3621`, `c/qrcodegen.h` @
-  `f3705873ab6cc5e4ff64400d227dba2b5164ce74`; pinned 2026-11-08, SHA-256 digests and pin
+  `9a217d443937f60cc56c1458c39a211d7f2d3af5`; pinned 2026-12-08, SHA-256 digests and pin
   metadata in `third_party/qrcodegen/vendor-provenance.txt`).
 * **Local deviations:** documented in `third_party/qrcodegen/AUTHORS` and captured in
   `third_party/qrcodegen/local-deviations.patch` (include guard, unconditional
@@ -140,11 +143,12 @@ pip versions and are not part of the distributed product.
 > exist on type 'Repository'` and the auditor falls back to the REST
 > `GET /repos/{owner}/{repo}/dependencies` endpoint. If that endpoint also
 > returns 404 — as it does today, because the REST dependency-graph endpoints
-> are feature-gated and this repository is private (no dependency-graph data
-> exists to serve) — the job records an empty payload and the audit passes with
-> an INFO no-op. When real data does arrive (a REST array of packages), the
-> auditor cross-checks package names against this file (REST responses carry no
-> license data).
+> are feature-gated per account (they 404 even for public repositories) and
+> this manifest-free project has no indexed dependency data (the repository
+> was made public on 2026-11-24) — the job records an empty payload and the
+> audit passes with an INFO no-op. When real data does arrive (a REST array of
+> packages), the auditor cross-checks package names against this file (REST
+> responses carry no license data).
 | Vendor drift audit | The vendored QR encoder matches its pinned upstream revision (SHA-256 + token-level equivalence), and upstream has not advanced past the pin. | CI job in `vendor-audit.yml` |
 
 This notices file is shipped in the RPM **source** tarball alongside `LICENSE` so that anyone

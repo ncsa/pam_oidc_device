@@ -5,6 +5,7 @@
 ## Table of Contents
 
 * [Reporting a Vulnerability](#reporting-a-vulnerability)
+* [Incident Response](#incident-response)
 * [Security Documentation](#security-documentation)
 
 ---
@@ -13,20 +14,109 @@
 
 > [!IMPORTANT]
 > **Found a vulnerability? Do not open a public issue or discuss it publicly.**
-> Report it privately by email to **help@ncsa.illinois.edu**.
+> Report it privately by email to the University of Illinois Cybersecurity Team:
+> **[securitysupport@illinois.edu](mailto:securitysupport@illinois.edu)**.
 
-If you discover a potential security vulnerability in `pam_oidc_device`, report
-your findings via email:
+`pam_oidc_device` is developed by NCSA CyberInfrastructure at the University of
+Illinois, and security disclosures follow the
+[University of Illinois Cybersecurity Vulnerability Disclosure](https://go.illinois.edu/vulnerability)
+program.
 
-* **Contact Email:** `help@ncsa.illinois.edu`
+### How to disclose a vulnerability
 
-To help evaluate and address the report, please include as much detail as possible:
+Send an email to [securitysupport@illinois.edu](mailto:securitysupport@illinois.edu).
 
-1. A description of the issue and its potential security impact.
-2. Step-by-step instructions or proof-of-concept code to reproduce the issue.
-3. Relevant environment details, affected operating systems, and dependency versions (`libcurl`, `json-c`, `glibc`, etc.).
+To help the Cybersecurity Team review, investigate, and validate your report,
+please include as much detail as possible:
 
-Reports will be reviewed on a best-effort basis as maintainer resources permit.
+1. A detailed description of your discovery and its impact — what could happen
+   if the vulnerability were exploited.
+2. Clear, concise, reproducible steps or a working proof of concept. If
+   applicable, include screenshots or videos — these can assist in reproducing
+   the issue.
+3. Relevant environment details, affected operating systems, and dependency
+   versions (`libcurl`, `json-c`, `glibc`, etc.).
+4. Any additional related logs or supporting information.
+5. A recommended solution (optional, but appreciated).
+
+Reports are reviewed, investigated, and validated per the disclosure program;
+please allow **four weeks** before contacting the team for an update.
+
+### Safe harbor and rules of engagement
+
+Vulnerability research conducted within the terms of the disclosure program and
+Illinois IT policies is considered **lawful, helpful to the Illinois
+cybersecurity posture, and conducted in good faith**. In particular, you must:
+
+* **Work with the team.** Promptly report any findings, stop after you find the
+  first vulnerability, and request permission to continue testing.
+* **Respect privacy.** Contact the team immediately if you access anyone else's
+  data — usernames, passwords, or other credentials — and do not save, store, or
+  transmit that information.
+* **Act in good faith.** Report the vulnerability with no conditions attached,
+  and do not publicly disclose any vulnerability without explicit written
+  permission from Technology Services.
+
+You must not perform tests that disrupt services (including denial-of-service or
+resource-exhaustion attacks), exfiltrate data (use a proof of concept instead),
+or use a vulnerability to disable further security controls.
+
+The full terms — including what else not to do, and examples of vulnerabilities
+in and out of scope — are documented on the
+[Vulnerability Disclosure](https://go.illinois.edu/vulnerability) page. If you
+are uncertain whether your security research is consistent with the program,
+email your question to [security@illinois.edu](mailto:security@illinois.edu).
+
+> [!NOTE]
+> The University of Illinois does not offer compensation for vulnerability
+> disclosures.
+
+---
+
+## Incident Response
+
+The procedure above covers *reported* vulnerabilities. This section is the
+project-level checklist for incidents in which the module, its source
+repository, or its release channel is suspected **compromised** (malicious code
+merged or pushed, tampered release artifacts, or leaked release/automation
+credentials). Anything touching institutional systems or data is additionally
+governed by the University's incident process — coordinate with the
+Cybersecurity Team rather than acting alone.
+
+1. **Contain.** Stop distribution of the affected artifacts: yank/withdraw any
+   affected GitHub releases or tags. The project publishes **source only** (no
+   binary packages), so the exposure path is operators who built from the
+   affected commits or tags — they are the population to notify in step 4. If
+   repository write access or an automation credential is suspected leaked,
+   rotate it immediately and audit recent pushes, tags, and workflow runs.
+2. **Assess.** Bound the affected version range using the provenance records:
+   the signed Git history, `CHANGELOG.md` (version boundaries), and the
+   vendored-component pins (`third_party/qrcodegen/vendor-provenance.txt`).
+   Identify the operators who could have built from a compromised tag or
+   `main` in that range. Third-party repackaging is outside the project's
+   control but should be considered when assessing exposure.
+3. **Remediate.** Build and verify the fix through the normal CI-mirrored gates
+   (zero-warning build, CMocka suite, sanitizers, lint, e2e sandbox); re-cut a
+   clean release from a verified commit. If user credentials or provider data
+   could be implicated, involve the Cybersecurity Team before publishing
+   anything.
+4. **Communicate.** Publish an advisory: a `CHANGELOG.md` entry (severity and
+   affected versions), a status note in the README, and release notes for the
+   clean version. When institutional accounts or data are implicated, follow
+   the University's notification process instead of publishing details
+   independently.
+5. **Review.** Add regression coverage (unit/e2e/CI gate) for the failure mode
+   that allowed the incident, record the lessons in the maintainers' working
+   notes, and — if trust boundaries changed — append an entry to the threat
+   model's [Reassessment Record](docs/threat-model.md#reassessment-record).
+
+> [!NOTE]
+> The project does not publish binary packages: operators build from source
+> using the provided scripts, so artifact integrity rests on the Git repository
+> itself (tagged releases). The CI RPM/DEB builds validate the packaging path —
+> they are not distributed. If release signing is introduced, suspected key
+> compromise additionally requires key rotation and revocation of every
+> artifact signed with the exposed key.
 
 ---
 

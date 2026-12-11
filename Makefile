@@ -12,7 +12,7 @@
 #     make VERSION=0.3.0
 # Keep these in sync with include/metadata.h when the metadata changes.
 NAME        ?= pam_oidc_device
-VERSION     ?= 0.3.7
+VERSION     ?= 0.3.8
 DESCRIPTION ?= PAM authentication module for OAuth 2.0 Device Authorization Grant
 
 CC ?= gcc
@@ -59,7 +59,7 @@ CONFIG_DEFAULT = config/$(NAME).conf
 PAM_DIR ?= /lib64/security
 CONFIG_DIR ?= /etc
 
-.PHONY: all build lint check-scrub check-licenses sanitize test test-sanitize fuzz-preflight fuzz fuzz-build sandbox sandbox-shell install uninstall clean rpm deb
+.PHONY: all build lint check-scrub check-licenses sanitize test test-sanitize fuzz-preflight fuzz fuzz-build sandbox sandbox-shell install uninstall clean rpm deb sbom sbom-static
 
 all: build
 
@@ -268,10 +268,15 @@ clean:
 # `rpm` always starts from `clean` so the source tarball is packaged from a
 # pristine tree: a prior local build's stale *.o files (or the module .so)
 # must never leak into the distributed source tarball.
+#
+# scripts/generate-sbom.py ships in the tarball because the spec's %install
+# embeds the environment SBOM (`make sbom`) into the package; the generator
+# reads only include/metadata.h, the qrcodegen provenance pins, and the
+# packaging spec itself — all present in the tarball.
 rpm: clean
 	mkdir -p rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
 	tar --transform 's,^,$(NAME)-$(VERSION)/,' -czf rpmbuild/SOURCES/$(NAME)-$(VERSION).tar.gz \
-		src include third_party config packaging Makefile README.md LICENSE THIRD_PARTY_NOTICES.md SECURITY.md CHANGELOG.md tests
+		src include third_party config packaging scripts/generate-sbom.py Makefile README.md LICENSE THIRD_PARTY_NOTICES.md SECURITY.md CHANGELOG.md tests
 	cp packaging/$(NAME).spec rpmbuild/SPECS/
 	python3 packaging/gen-changelog.py CHANGELOG.md include/metadata.h >> rpmbuild/SPECS/$(NAME).spec
 	rpmbuild --define "_topdir $(CURDIR)/rpmbuild" \
@@ -290,3 +295,25 @@ rpm: clean
 # `make deb` on Debian 13 and Ubuntu 26.04 LTS.
 deb:
 	./packaging/build-deb.sh $(NAME) $(VERSION) "$(DESCRIPTION)"
+
+# SPDX SBOM generation (scripts/generate-sbom.py; see docs/packaging.md
+# "Software Bill of Materials"). Identity comes from include/metadata.h, the
+# vendored qrcodegen pins from third_party/qrcodegen/vendor-provenance.txt,
+# and the runtime dependency list from the packaging spec (the generator
+# fails if the spec and the SBOM drift apart). The environment SBOM is also
+# embedded in the package payloads (spec %install / packaging/build-deb.sh)
+# and uploaded per-distro by the distro-build CI job.
+#
+#   make sbom          environment-specific SBOM from the BUILT module: ldd +
+#                      distro package versions -> build/ (git-ignored).
+#                      Linux host (or CI-mirror container) with the module built.
+#   make sbom-static   the checked-in SBOM.spdx.json: evergreen inventory
+#                      (no host-version claims — runtime library versions are
+#                      supplied by the host distribution). Part of the release
+#                      procedure (docs/developer/sdlc.md section 5).
+sbom: $(TARGET)
+	@mkdir -p build
+	python3 scripts/generate-sbom.py --output build/$(NAME)-$(VERSION).spdx.json $(TARGET)
+
+sbom-static:
+	python3 scripts/generate-sbom.py --static --output SBOM.spdx.json

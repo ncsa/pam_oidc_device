@@ -30,9 +30,8 @@ Illinois public-facing content:
   as plain, selectable terminal text — never image-only — and no prompt
   information depends on color. The built-in default prompt can render the
   sign-in URL(s) as a clickable hyperlink (OSC 8), but off by default
-  (`[prompt] clickable_url = false`): `auto` enables it only when the
-  presenting terminal positively identifies as OSC 8-capable (iTerm2, WezTerm,
-  kitty, GNOME Terminal, ...), and `true` forces it on — off remains the safe
+  (`[prompt] clickable_url = false`): `true` forces it on — enable it only
+  where every client terminal is known to implement OSC 8; off remains the safe
   choice for macOS Terminal.app, which does not implement OSC 8.
   That decoration is strictly *supplemental* — the URL is always displayed in
   full as plain, selectable text (its visible label is the URL itself) and no

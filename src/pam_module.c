@@ -20,6 +20,7 @@
 #include "../include/pam_oidc_device.h"
 #include "device_flow.h"
 #include <errno.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -111,8 +112,8 @@ static int build_form_postfields(CURL *curl, const char **keys, const char **val
             return -1;
         }
 
-        size_t key_len = strlen(keys[i]);
-        size_t val_len = strlen(enc_val);
+        const size_t key_len = strlen(keys[i]);
+        const size_t val_len = strlen(enc_val);
 
         /* Prevent potential size_t wrap-around integer overflows */
         if (key_len > SIZE_MAX - val_len - 3 || buf_len > SIZE_MAX - (key_len + val_len + 3)) {
@@ -122,7 +123,7 @@ static int build_form_postfields(CURL *curl, const char **keys, const char **val
             return -1;
         }
 
-        size_t needed = buf_len + key_len + val_len + 3;
+        const size_t needed = buf_len + key_len + val_len + 3;
 
         if (needed >= buf_size) {
             size_t new_size = buf_size;
@@ -146,7 +147,7 @@ static int build_form_postfields(CURL *curl, const char **keys, const char **val
             buf_size = new_size;
         }
 
-        int written =
+        const int written =
             snprintf(buf + buf_len, buf_size - buf_len, "%s%s=%s", (buf_len > 0) ? "&" : "", keys[i], enc_val);
         curl_free(enc_val);
 
@@ -171,8 +172,14 @@ static int build_form_postfields(CURL *curl, const char **keys, const char **val
  * scrubs every string buffer (content plus the terminating NUL) with `secure_memzero()` so
  * the caller can safely release the tree immediately afterwards.
  *
- * The recursion is bounded by json-c's maximum parse depth, so a provider JSON
- * document cannot drive the stack depth without limit. Declared in
+ * The recursion is bounded by json-c's parser, not by this function: every tree
+ * it receives in this module originates from `json_tokener_parse()`, whose
+ * tokener enforces a fixed nesting-depth limit (`JSON_TOKENER_MAX_DEPTH`, 32 in
+ * current json-c releases — documents nested deeper than 31 levels are rejected
+ * at parse time; pinned by test in tests/test_suite.c). A provider JSON
+ * document therefore cannot drive the recursion past a few dozen stack frames
+ * (on the order of a kilobyte), safe even on the small thread/process stacks of
+ * modestly sized production servers. Declared in
  * include/pam_oidc_device.h so that src/jwt.c can scrub provider-parsed token
  * payload trees before json_object_put().
  *
@@ -284,7 +291,7 @@ int poll_request_budget(const struct timespec *now, const struct timespec *deadl
     if (!timespec_before(now, deadline)) {
         return 0;
     }
-    long remain_ms = (long)((deadline->tv_sec - now->tv_sec) * 1000);
+    const long remain_ms = (long)((deadline->tv_sec - now->tv_sec) * 1000);
     if (remain_ms <= 0L) {
         /* The monotonic check above guarantees `now` is before the deadline at
          * nanosecond precision, but the whole-second difference can still be zero
@@ -426,15 +433,22 @@ int request_device_authorization(pam_handle_t *pamh, const config_t *cfg, loglev
     /* Validate provider URLs and user code against injection attacks */
     if (!is_valid_https_url(dev->verification_uri) || !is_safe_user_code(dev->user_code) ||
         (dev->verification_uri_complete && !is_valid_https_url(dev->verification_uri_complete))) {
-        if (pamh) {
-            pam_oauth_log(pamh, loglevel, LOGLEVEL_ERROR, LOG_ERR,
-                          "Insecure or malformed URL/code in provider response");
-        }
+        pam_oauth_log(pamh, loglevel, LOGLEVEL_ERROR, LOG_ERR, "Insecure or malformed URL/code in provider response");
         return PAM_SERVICE_ERR;
     }
 
     int interval = (j_int && json_object_is_type(j_int, json_type_int)) ? json_object_get_int(j_int) : 5;
     if (interval < MIN_POLL_INTERVAL) {
+        /* RFC 8628 §3.5: the interval defaults to 5 s when absent and a client
+         * must not poll more frequently than the provider allows, so a provider
+         * advertising less than 5 s is itself non-compliant. Clamping UP polls
+         * more slowly than asked — the safe, spec-compliant direction — so this
+         * is a DEBUG observability line, unlike the downward clamp below, which
+         * polls faster than the provider asked and is logged at INFO as a
+         * documented, provider-visible deviation. */
+        pam_oauth_log(pamh, loglevel, LOGLEVEL_DEBUG, LOG_DEBUG,
+                      "Provider poll interval %ds is below the RFC 8628 minimum; clamping to %ds", interval,
+                      MIN_POLL_INTERVAL);
         interval = MIN_POLL_INTERVAL;
     }
 
@@ -449,11 +463,9 @@ int request_device_authorization(pam_handle_t *pamh, const config_t *cfg, loglev
          * The trade-off is polling faster than the provider asked for — a bounded,
          * provider-visible deviation that is preferable to a guaranteed timeout.
          * Raising the cap is a public-interface change (include/pam_oidc_device.h). */
-        if (pamh) {
-            pam_oauth_log(pamh, loglevel, LOGLEVEL_INFO, LOG_WARNING,
-                          "Provider poll interval %ds exceeds supported maximum; clamping to %ds", interval,
-                          MAX_SUPPORTED_POLL_INTERVAL);
-        }
+        pam_oauth_log(pamh, loglevel, LOGLEVEL_INFO, LOG_WARNING,
+                      "Provider poll interval %ds exceeds supported maximum; clamping to %ds", interval,
+                      MAX_SUPPORTED_POLL_INTERVAL);
         interval = MAX_SUPPORTED_POLL_INTERVAL;
     }
 
@@ -566,7 +578,7 @@ int poll_for_access_token(pam_handle_t *pamh, const config_t *cfg, loglevel_t lo
      * immediately (no leading sleep) so the user does not wait a full interval before the
      * initial token request; subsequent polls are spaced by the (possibly adjusted) interval. */
     int interval = dev->poll_interval;
-    int first_poll = 1;
+    bool first_poll = true;
     while (1) {
         /* Scheduling decision for this iteration, from the pure (clock-injected)
          * helper: first poll runs now, later polls sleep until next_poll, and a
@@ -577,7 +589,7 @@ int poll_for_access_token(pam_handle_t *pamh, const config_t *cfg, loglevel_t lo
             pam_oauth_log(pamh, loglevel, LOGLEVEL_ERROR, LOG_ERR, "Failed to read monotonic clock");
             return PAM_SYSTEM_ERR;
         }
-        poll_sched_action_t sched = poll_loop_schedule(first_poll, interval, &now, &dev->deadline, &next_poll);
+        const poll_sched_action_t sched = poll_loop_schedule(first_poll, interval, &now, &dev->deadline, &next_poll);
 
         if (sched == POLL_SCHED_EXPIRED) {
             pam_oauth_log(pamh, loglevel, LOGLEVEL_DEBUG, LOG_DEBUG,
@@ -590,7 +602,7 @@ int poll_for_access_token(pam_handle_t *pamh, const config_t *cfg, loglevel_t lo
             /* Sleep until the next poll deadline: a single uninterrupted sleep of the full
              * interval, so the token endpoint is never polled more frequently than the
              * provider's `interval` allows. */
-            int sleep_rc = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next_poll, NULL);
+            const int sleep_rc = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next_poll, NULL);
             if (sleep_rc == EINTR) {
                 /* A signal (e.g. user-initiated cancellation / SIGTERM) interrupted the
                  * poll sleep. Resuming the loop would keep a possibly abandoned session
@@ -614,9 +626,9 @@ int poll_for_access_token(pam_handle_t *pamh, const config_t *cfg, loglevel_t lo
          * re-read here so the budget reflects the post-sleep time, not the
          * scheduling decision's snapshot. */
         long req_timeout_ms = 0;
-        int budget_ok = 0;
+        bool budget_ok = false;
         if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
-            budget_ok = poll_request_budget(&now, &dev->deadline, &req_timeout_ms);
+            budget_ok = poll_request_budget(&now, &dev->deadline, &req_timeout_ms) != 0;
         }
         if (!budget_ok) {
             /*
@@ -634,8 +646,8 @@ int poll_for_access_token(pam_handle_t *pamh, const config_t *cfg, loglevel_t lo
                       req_timeout_ms);
 
         free_http_response(token_resp);
-        int req_rc = http_request("POST", cfg->token_endpoint, *token_postfields, NULL, cfg->proxy, req_timeout_ms,
-                                  token_resp, loglevel, pamh);
+        const int req_rc = http_request("POST", cfg->token_endpoint, *token_postfields, NULL, cfg->proxy,
+                                        req_timeout_ms, token_resp, loglevel, pamh);
 
         if (req_rc == 0) {
             if (is_retryable_token_http_status(token_resp->status_code)) {
@@ -689,7 +701,7 @@ int poll_for_access_token(pam_handle_t *pamh, const config_t *cfg, loglevel_t lo
                     struct json_object *j_acc = NULL;
                     if (json_object_object_get_ex(*tok_json, "access_token", &j_acc) && j_acc &&
                         json_object_is_type(j_acc, json_type_string)) {
-                        size_t token_len = (size_t)json_object_get_string_len(j_acc);
+                        const size_t token_len = (size_t)json_object_get_string_len(j_acc);
                         if (token_len > 0 && token_len <= MAX_ACCESS_TOKEN_LEN) {
                             *access_token = strdup(json_object_get_string(j_acc));
                             if (!*access_token) {
@@ -746,7 +758,12 @@ int poll_for_access_token(pam_handle_t *pamh, const config_t *cfg, loglevel_t lo
                              * service-unavailable notice. */
                             if (strcmp(err, "expired_token") == 0) {
                                 *phase = TOKEN_PHASE_EXPIRED;
-                            } else if (strcmp(err, "access_denied") == 0) {
+                            } else if (strcmp(err, "access_denied") == 0 ||
+                                       strcmp(err, "authorization_declined") == 0) {
+                                /* access_denied is the RFC 8628 spelling; Microsoft Entra ID
+                                 * reports a user-declined sign-in as authorization_declined.
+                                 * Both map to the same denied phase and its "not approved"
+                                 * user notice. */
                                 *phase = TOKEN_PHASE_DENIED;
                             }
                             pam_oauth_log(pamh, loglevel, LOGLEVEL_ERROR, LOG_ERR,
@@ -785,10 +802,8 @@ int poll_for_access_token(pam_handle_t *pamh, const config_t *cfg, loglevel_t lo
     }
 
     if (!*access_token) {
-        if (pamh) {
-            pam_oauth_log(pamh, loglevel, LOGLEVEL_ERROR, LOG_ERR,
-                          "Authentication failed for user '%s': timed out or denied", pam_user);
-        }
+        pam_oauth_log(pamh, loglevel, LOGLEVEL_ERROR, LOG_ERR,
+                      "Authentication failed for user '%s': timed out or denied", pam_user);
         return PAM_AUTH_ERR;
     }
 
@@ -882,10 +897,7 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
 
     /* Initialize global cURL environment exactly once */
     if (oauth_http_global_init() != 0) {
-        if (pamh) {
-            pam_oauth_log(pamh, active_loglevel, LOGLEVEL_ERROR, LOG_ERR,
-                          "Failed to initialize global cURL environment");
-        }
+        pam_oauth_log(pamh, active_loglevel, LOGLEVEL_ERROR, LOG_ERR, "Failed to initialize global cURL environment");
         notify_user_failure(pamh, USER_NOTICE_SERVICE);
         return PAM_SERVICE_ERR;
     }
@@ -929,11 +941,11 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
      * provider's discovery document once per attempt; any probe failure fails safe
      * to "off" so a discovery outage (or inconclusive metadata) can never block
      * logins. The probe logs its decision and rationale. */
-    int pkce_active = cfg.use_pkce;
+    bool pkce_active = cfg.use_pkce != 0;
     if (cfg.use_pkce == 2) {
         int supported = 0;
         (void)discovery_probe_pkce(cfg.discovery_endpoint, cfg.proxy, &supported, active_loglevel, pamh);
-        pkce_active = supported;
+        pkce_active = supported != 0;
     }
 
     curl = curl_easy_init();

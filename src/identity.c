@@ -20,6 +20,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <pwd.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -126,30 +127,26 @@ int verify_claim(const char *pam_user, const char *raw_claim, const config_t *cf
 
     /* Step 2: Compile user-specified POSIX extended regular expression pattern */
     regex_t regex;
-    int reg_res = regcomp(&regex, cfg->claim_regex, REG_EXTENDED);
+    const int reg_res = regcomp(&regex, cfg->claim_regex, REG_EXTENDED);
     if (reg_res != 0) {
-        if (pamh) {
-            char err_buf[128];
-            regerror(reg_res, &regex, err_buf, sizeof(err_buf));
-            pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR, "Regex compilation failed for pattern '%s': %s",
-                          cfg->claim_regex, err_buf);
-        }
+        char err_buf[128];
+        regerror(reg_res, &regex, err_buf, sizeof(err_buf));
+        pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR, "Regex compilation failed for pattern '%s': %s",
+                      cfg->claim_regex, err_buf);
         return 0;
     }
 
     /* Step 3: Ensure requested capture group index does not exceed regex pattern capacity */
     if ((size_t)cfg->claim_capture_group > regex.re_nsub) {
-        if (pamh) {
-            pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR,
-                          "Configured capture group %d exceeds regex capture group count %zu", cfg->claim_capture_group,
-                          regex.re_nsub);
-        }
+        pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR,
+                      "Configured capture group %d exceeds regex capture group count %zu", cfg->claim_capture_group,
+                      regex.re_nsub);
         regfree(&regex);
         return 0;
     }
 
     /* Step 4: Allocate match array structure to hold target capture group matches */
-    size_t max_matches = (size_t)cfg->claim_capture_group + 1U;
+    const size_t max_matches = (size_t)cfg->claim_capture_group + 1U;
     regmatch_t *matches = calloc(max_matches, sizeof(regmatch_t));
     if (!matches) {
         regfree(&regex);
@@ -174,14 +171,14 @@ int verify_claim(const char *pam_user, const char *raw_claim, const config_t *cf
     }
 
     /* Step 6: Verify capture group offset validity and extract matched substring slice */
-    int group = cfg->claim_capture_group;
+    const int group = cfg->claim_capture_group;
     if (matches[group].rm_so == -1 || matches[group].rm_eo == -1 || matches[group].rm_eo <= matches[group].rm_so) {
         free(matches);
         regfree(&regex);
         return 0;
     }
 
-    size_t extracted_len = (size_t)(matches[group].rm_eo - matches[group].rm_so);
+    const size_t extracted_len = (size_t)(matches[group].rm_eo - matches[group].rm_so);
     char extracted_claim[256] = {0};
 
     /* Protect against destination extraction buffer overflows */
@@ -199,7 +196,7 @@ int verify_claim(const char *pam_user, const char *raw_claim, const config_t *cf
     regfree(&regex);
 
     /* Step 8: Compare extracted identity claim against target PAM user */
-    int matched = 0;
+    bool matched = false;
     if (cfg->case_sensitive) {
         matched = (strcmp(pam_user, extracted_claim) == 0);
     } else {
@@ -219,6 +216,9 @@ int verify_claim(const char *pam_user, const char *raw_claim, const config_t *cf
                       pam_user);
     }
 
+    /* extracted_claim holds the provider-supplied identity value (PII) for the
+     * comparison; scrub it before returning. */
+    secure_memzero(extracted_claim, sizeof(extracted_claim));
     return matched;
 }
 
@@ -260,7 +260,7 @@ int verify_user_access(const char *pam_user, const config_t *cfg, pam_handle_t *
     if (!pam_user || !cfg) {
         return 0;
     }
-    int cs = cfg->case_sensitive;
+    const int cs = cfg->case_sensitive;
 
     /* Resolve the requesting account to its numeric uid once, up front, so the uid-0 gate
      * and the system-uid range guard below share a single, well-defined result. Three
@@ -296,7 +296,7 @@ int verify_user_access(const char *pam_user, const config_t *cfg, pam_handle_t *
          * keeps reporting ERANGE) is not a realistic passwd entry: the lookup is
          * reported as a genuine error and each active uid gate keeps its fail-closed
          * behavior. */
-        long hint = sysconf(_SC_GETPW_R_SIZE_MAX);
+        const long hint = sysconf(_SC_GETPW_R_SIZE_MAX);
         size_t pw_buf_len = (hint > 0 && hint <= PWNAM_BUF_MAX_LEN) ? (size_t)hint : PWNAM_BUF_INITIAL_LEN;
         pw_buf = malloc(pw_buf_len);
         if (pw_buf == NULL) {
@@ -355,7 +355,7 @@ int verify_user_access(const char *pam_user, const config_t *cfg, pam_handle_t *
      * apply. If the lookup itself errors, the uid cannot be established and the gate
      * fails closed. */
     if (!cfg->allow_root) {
-        int uid0_account = (pwnam_state == PWNAM_FOUND && acct_uid == 0);
+        const bool uid0_account = (pwnam_state == PWNAM_FOUND && acct_uid == 0);
         if (uid0_account) {
             pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR,
                           "Uid-0 account '%s' is refused: set 'allow_root = true' in [access] to permit root "
@@ -443,10 +443,7 @@ static int group_value_denied(const char *val, const config_t *cfg, int case_sen
  * @return 1 if the value is permitted by the allow set, 0 otherwise.
  */
 static int group_value_allowed(const char *val, const config_t *cfg, int case_sensitive) {
-    if (list_contains(cfg->allow_groups, val, case_sensitive)) {
-        return 1;
-    }
-    return 0;
+    return list_contains(cfg->allow_groups, val, case_sensitive);
 }
 
 /**
@@ -482,9 +479,9 @@ int verify_group_membership(const struct json_object *uinfo_json, const config_t
         return 0;
     }
 
-    int allow_active = strlen(cfg->allow_groups) > 0;
-    int deny_active = strlen(cfg->deny_groups) > 0;
-    int active = cfg->enforce_groups || allow_active || deny_active;
+    const bool allow_active = strlen(cfg->allow_groups) > 0;
+    const bool deny_active = strlen(cfg->deny_groups) > 0;
+    const bool active = cfg->enforce_groups || allow_active || deny_active;
 
     /* No group/role restriction is configured: authorization is bypassed. */
     if (!active) {
@@ -508,7 +505,7 @@ int verify_group_membership(const struct json_object *uinfo_json, const config_t
     }
 
     const char *target_field = (strlen(cfg->group_claim_field) > 0) ? cfg->group_claim_field : "groups";
-    int cs = cfg->case_sensitive;
+    const int cs = cfg->case_sensitive;
 
     struct json_object *j_group = NULL;
     /* json-c represents a JSON null value as a NULL pointer, so a null claim reaches
@@ -524,17 +521,29 @@ int verify_group_membership(const struct json_object *uinfo_json, const config_t
      * see exactly what the provider sent when an allow/deny list unexpectedly matches or
      * misses. Policy-consistent: the raw claim value is logged only at LOGLEVEL_VERBOSE,
      * never at DEBUG or below; pam_oauth_log() C-escapes every untrusted byte before
-     * syslog. The compact JSON representation (no pretty-print spacing) is owned by
-     * the parsed tree and zeroed with it. NOSLASHESCAPE keeps `/` unescaped so URN-style
-     * group names are copy-paste safe. */
-    const char *raw_group_claim = json_object_to_json_string_ext(j_group, JSON_C_TO_STRING_NOSLASHESCAPE);
-    if (raw_group_claim) {
-        pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_VERBOSE, LOG_DEBUG, "Group claim '%s' content: %s", target_field,
-                      raw_group_claim);
+     * syslog. NOSLASHESCAPE keeps `/` unescaped so URN-style group names are copy-paste
+     * safe. The compact JSON representation is a json-c-owned serialization cache — NOT
+     * a tree string leaf, so secure_zero_json_tree() does not zero it — so it is built
+     * only when the line will actually be emitted (pam_oauth_will_log) and is
+     * secure_memzero()'d right after. */
+    if (pam_oauth_will_log(pamh, cfg->loglevel, LOGLEVEL_VERBOSE)) {
+        const char *raw_group_claim = json_object_to_json_string_ext(j_group, JSON_C_TO_STRING_NOSLASHESCAPE);
+        if (raw_group_claim != NULL) {
+            pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_VERBOSE, LOG_DEBUG, "Group claim '%s' content: %s",
+                          target_field, raw_group_claim);
+            secure_memzero((void *)raw_group_claim, strlen(raw_group_claim) + 1);
+        }
     }
 
-    int matched_deny = 0;
-    int matched_allow = 0;
+    /* Deny precedence makes the early break in the scans below element-order-safe:
+     * matched_allow is consulted only when matched_deny is false, which is exactly
+     * the case where no deny match broke the scan, so every element (or delimited
+     * token) was examined and matched_allow is complete. A deny match ends its scan
+     * early with matched_allow possibly unset, but the refusal it decides cannot be
+     * changed by the un-scanned remainder. (Regression-tested in both claim shapes
+     * with both element orders: tests/test_suite.c group-membership tests.) */
+    bool matched_deny = false;
+    bool matched_allow = false;
 
     /* Handle JSON Array claims (e.g., ["admin", "sysadmins", "users"]) */
     if (json_object_is_type(j_group, json_type_array)) {
@@ -555,11 +564,11 @@ int verify_group_membership(const struct json_object *uinfo_json, const config_t
             }
             const char *val = json_object_get_string(item);
             if (group_value_denied(val, cfg, cs)) {
-                matched_deny = 1;
+                matched_deny = true;
                 break;
             }
             if (group_value_allowed(val, cfg, cs)) {
-                matched_allow = 1;
+                matched_allow = true;
             }
         }
     }
@@ -578,6 +587,12 @@ int verify_group_membership(const struct json_object *uinfo_json, const config_t
             size_t val_len = strlen(val);
             char *val_copy = malloc(val_len + 1);
             if (!val_copy || copy_checked(val_copy, val_len + 1, val) != 0) {
+                if (val_copy != NULL) {
+                    /* val_copy is a copy of the provider group claim (PII) that
+                     * secure_zero_json_tree() cannot see — scrub what a failed
+                     * copy may have left before releasing it. */
+                    secure_memzero(val_copy, val_len + 1);
+                }
                 free(val_copy);
                 pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR,
                               "Group authorization failed: "
@@ -588,7 +603,11 @@ int verify_group_membership(const struct json_object *uinfo_json, const config_t
             char *saveptr = NULL;
             /* `group_claim_delimiter` is a single printable ASCII character validated at config
              * load (default ','); fall back to ',' for config_t values that did not go through
-             * load_config() so strtok_r never receives an empty delimiter set. */
+             * load_config() so strtok_r never receives an empty delimiter set. A claim string
+             * containing none of the delimiter reads as ONE group entry — indistinguishable
+             * from a legitimate single-group claim — so a wrong delimiter cannot be detected
+             * here: it fails closed under an allow list (no entry matches) but silently
+             * disables a deny-only policy. Documented for operators in docs/access-control.md. */
             const char *delim = (cfg->group_claim_delimiter[0] != '\0') ? cfg->group_claim_delimiter : ",";
             char *token = strtok_r(val_copy, delim, &saveptr);
             while (token) {
@@ -602,13 +621,17 @@ int verify_group_membership(const struct json_object *uinfo_json, const config_t
                 }
 
                 if (group_value_denied(token, cfg, cs)) {
-                    matched_deny = 1;
+                    matched_deny = true;
                     break;
                 } else if (group_value_allowed(token, cfg, cs)) {
-                    matched_allow = 1;
+                    matched_allow = true;
                 }
                 token = strtok_r(NULL, delim, &saveptr);
             }
+            /* val_copy holds the provider group/role claim (PII) for the whole
+             * split loop; it is a heap copy of a tree leaf, so the tree scrub in
+             * the caller does not cover it — scrub the full buffer before free. */
+            secure_memzero(val_copy, val_len + 1);
             free(val_copy);
         }
     } else {
@@ -679,7 +702,10 @@ int verify_userinfo_identity(pam_handle_t *pamh, const config_t *cfg, loglevel_t
     pam_oauth_log(pamh, loglevel, LOGLEVEL_DEBUG, LOG_DEBUG,
                   "UserInfo claim payload received: %zu bytes, claim field '%s' present", userinfo_size,
                   cfg->claim_field);
-    {
+    /* The VERBOSE claim listing serializes every claim value; the whole block is
+     * gated on the emission level so the (PII-bearing) serializations are built
+     * only when a line will actually be emitted. */
+    if (pam_oauth_will_log(pamh, loglevel, LOGLEVEL_VERBOSE)) {
         struct json_object_iter it;
         /* Cap the claim listing; larger payloads get a summary line instead.
          * json_object_object_length() returns int on older json-c (EL8/EL9) and size_t on
@@ -693,16 +719,20 @@ int verify_userinfo_identity(pam_handle_t *pamh, const config_t *cfg, loglevel_t
             if (claims_left == 0) {
                 break;
             }
-            int name_safe = 1;
+            bool name_safe = true;
             for (const char *p = it.key; p && *p != '\0'; p++) {
                 if ((unsigned char)*p < 0x20 || (unsigned char)*p > 0x7E) {
-                    name_safe = 0;
+                    name_safe = false;
                     break;
                 }
             }
             /* Compact JSON representation of the value (string claims arrive JSON-quoted,
-             * arrays/objects compacted, JSON null as "null"); owned by the parsed tree and
-             * zeroed with it. NULL only on serializer allocation failure.
+             * arrays/objects compacted, JSON null as "null"). It is a json-c-owned
+             * serialization cache — NOT a tree string leaf, so secure_zero_json_tree()
+             * does not zero it — so it is secure_memzero()'d right after the log line.
+             * value_repr is NULL only on serializer allocation failure; a JSON null claim
+             * (it.val == NULL) instead yields json-c's static "null" literal in read-only
+             * memory, which is logged like any other value but never scrubbed.
              * NOSLASHESCAPE keeps `/` unescaped so URL/URN-style values are copy-paste
              * safe. */
             const char *value_repr = json_object_to_json_string_ext(it.val, JSON_C_TO_STRING_NOSLASHESCAPE);
@@ -712,6 +742,10 @@ int verify_userinfo_identity(pam_handle_t *pamh, const config_t *cfg, loglevel_t
             } else {
                 pam_oauth_log(pamh, loglevel, LOGLEVEL_VERBOSE, LOG_DEBUG,
                               "UserInfo claim (name contains non-printable bytes; withheld): %s", value);
+            }
+            /* it.val guard: never scrub the static "null" literal a null claim yields. */
+            if (it.val != NULL && value_repr != NULL) {
+                secure_memzero((void *)value_repr, strlen(value_repr) + 1);
             }
             claims_left--;
         }
@@ -774,7 +808,7 @@ int verify_userinfo_identity(pam_handle_t *pamh, const config_t *cfg, loglevel_t
 
     /* Verify identity claim against requesting PAM user. */
     const char *raw_claim = json_object_get_string(j_claim);
-    int valid = verify_claim(pam_user, raw_claim, cfg, pamh);
+    const bool valid = verify_claim(pam_user, raw_claim, cfg, pamh) != 0;
     if (!valid) {
         pam_oauth_log(pamh, loglevel, LOGLEVEL_ERROR, LOG_ERR,
                       "Authentication failed for user '%s': claim verification failed", pam_user);

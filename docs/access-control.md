@@ -121,6 +121,13 @@ Some IdPs emit the group list as a single string joined by a separator other tha
 ```
 With `group_claim_field = member_of` and `group_claim_delimiter = ;`. Without the delimiter setting the whole string is treated as one (unmatchable) group name, so group lists never match.
 
+**A wrong delimiter fails open for deny-only policies — verify it against a real payload.** The module cannot detect a mismatched `group_claim_delimiter`: a claim string containing none of the configured delimiter character is indistinguishable from a legitimate single-group claim (which also contains no delimiter), so it is evaluated as one group entry. When that entry matches nothing — the typical mismatch outcome — the consequences differ by policy:
+
+* With only `allow_groups` configured, the user is **denied** (no group satisfies the allow list) — the mismatch fails closed.
+* With only `deny_groups` configured, the user is **allowed** (no group matches the deny list) — the mismatch **silently disables the deny policy**.
+
+When relying on `deny_groups` with a string-typed claim, confirm the delimiter against an actual provider payload: `loglevel = verbose` records the raw claim content (`Group claim '...' content: ...`) before matching. Note that `verbose` writes **every claim value — personal data — to the system log**: enable it only for this verification, then return to `info`, and keep its output out of centralized log collection while it is on (see [getting-started §7](getting-started.md#7-logging--auditing)). Prefer `allow_groups` where practical — its mismatch failure mode denies.
+
 ---
 
 ### Evaluation Precedence & Rules
@@ -130,6 +137,7 @@ With `group_claim_field = member_of` and `group_claim_delimiter = ;`. Without th
 3. **Allow List Validation:** If `allow_groups` is configured, at least one user group must match an allowed group entry.
 4. **Enforce Groups Guard:** If `enforce_groups = true` but no group lists are defined, authentication fails.
 5. **Fail-Closed on Unusable Claims:** With any group policy active, authentication also fails when the provider UserInfo payload is missing or invalid, the configured claim field is absent or JSON `null`, the claim has an unrecognized type (neither an array of strings nor a string), or a deny list is configured and the claim contains content that cannot be fully parsed (e.g., a non-string array element). Membership that cannot be established is treated as a non-match, which denies under both allow-only and deny-only policies — a deny list cannot be bypassed by omitting the claim or by serializing it in an unparseable form.
+6. **Usable Claims That Match Nothing Are Not "Unusable":** a claim that parses successfully but whose entries match no list entry — including a string claim split by a *mismatched* `group_claim_delimiter`, which reads as one non-matching entry (see [Delimited JSON String](#4-delimited-json-string-custom-separator)) — is outside rule 5's guarantee: a deny-only policy passes it (no deny match), while an allow list denies it (no allow match). A wrong delimiter is indistinguishable from a legitimate single-group claim, so the module cannot fail closed on it; verify the delimiter against a real provider payload when `deny_groups` is in use.
 
 ### Troubleshooting
 

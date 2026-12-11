@@ -5,7 +5,8 @@ name: Distro Package Builds
 # Debian / Ubuntu (DEB). Each matrix job runs inside the distro's own
 # base container (latest LTS release) and verifies the full local loop:
 # zero-warning build, unit tests, native binary package build, package
-# install, and on-disk layout check.
+# install, on-disk layout check (including the SBOM embedded in the
+# package), and an environment-specific SPDX SBOM upload per distro.
 #
 # The compiler/lint/test gates (compile-matrix, sanitize-test,
 # qr-scan-audit, e2e-sandbox) live in .github/workflows/build.yml.
@@ -34,11 +35,16 @@ jobs:
       fail-fast: false
       matrix:
         distro:
+          # `slug` is the filesystem-safe identifier used for the SBOM
+          # artifact name — display labels contain ':' and '/' (both
+          # invalid in upload-artifact names). Keep in sync with
+          # security-scan.yml.
           # EL: Rocky Linux mirrors RHEL. `dnf config-manager` needs
           # dnf-utils (EL8) / dnf-plugins-core (EL9+) and the optional
           # extra-products repo (powertools on EL8, crb on EL9+) enabled
           # before the spec's BuildRequires resolve.
           - label: "EL8: Rocky Linux 8 (RPM)"
+            slug: "el8"
             image: "rockylinux/rockylinux:8"
             pkg: rpm
             install: |
@@ -55,7 +61,10 @@ jobs:
               echo ">>> installing $MAIN_RPM"
               dnf install -y "$MAIN_RPM"
               ls -la /lib64/security/pam_oidc_device.so /etc/pam_oidc_device.conf
+              # The package must embed the environment SBOM (spec %install).
+              rpm -ql pam_oidc_device | grep -q 'SBOM.spdx.json'
           - label: "EL9: Rocky Linux 9 (RPM)"
+            slug: "el9"
             image: "rockylinux/rockylinux:9"
             pkg: rpm
             install: |
@@ -69,7 +78,10 @@ jobs:
               echo ">>> installing $MAIN_RPM"
               dnf install -y "$MAIN_RPM"
               ls -la /lib64/security/pam_oidc_device.so /etc/pam_oidc_device.conf
+              # The package must embed the environment SBOM (spec %install).
+              rpm -ql pam_oidc_device | grep -q 'SBOM.spdx.json'
           - label: "EL10: Rocky Linux 10 (RPM)"
+            slug: "el10"
             image: "rockylinux/rockylinux:10"
             pkg: rpm
             install: |
@@ -83,11 +95,14 @@ jobs:
               echo ">>> installing $MAIN_RPM"
               dnf install -y "$MAIN_RPM"
               ls -la /lib64/security/pam_oidc_device.so /etc/pam_oidc_device.conf
+              # The package must embed the environment SBOM (spec %install).
+              rpm -ql pam_oidc_device | grep -q 'SBOM.spdx.json'
           # SUSE: openSUSE Leap 16.0 is the current SUSE-family LTS-based
           # release. `make rpm` works unchanged (rpmbuild + dnf-equivalent
           # zypper); the spec's %if 0%{?suse_version} branch selects the
           # SUSE binary package names (libcurl4, libjson-c5, ...).
           - label: "SUSE: openSUSE Leap 16.0 (RPM)"
+            slug: "suse-leap-16"
             image: "opensuse/leap:16.0"
             pkg: rpm
             install: |
@@ -114,8 +129,11 @@ jobs:
               # local install test.
               zypper --non-interactive --no-gpg-checks install "$MAIN_RPM"
               ls -la /lib64/security/pam_oidc_device.so /etc/pam_oidc_device.conf
+              # The package must embed the environment SBOM (spec %install).
+              rpm -ql pam_oidc_device | grep -q 'SBOM.spdx.json'
           # Debian 13 (trixie) is the current Debian stable/LTS release.
           - label: "Debian 13 (DEB)"
+            slug: "debian-13"
             image: "debian:13"
             pkg: deb
             install: |
@@ -130,8 +148,11 @@ jobs:
               dpkg -i "$DEB"
               PAM_DIR="/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)/security"
               ls -la "$PAM_DIR/pam_oidc_device.so" /etc/pam_oidc_device.conf
+              # The package must embed the environment SBOM (build-deb.sh).
+              dpkg -L pam-oidc-device | grep -q 'SBOM.spdx.json'
           # Ubuntu 26.04 LTS is the current Ubuntu LTS release.
           - label: "Ubuntu 26.04 LTS (DEB)"
+            slug: "ubuntu-26-04"
             image: "ubuntu:26.04"
             pkg: deb
             install: |
@@ -147,6 +168,8 @@ jobs:
               dpkg -i "$DEB"
               PAM_DIR="/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)/security"
               ls -la "$PAM_DIR/pam_oidc_device.so" /etc/pam_oidc_device.conf
+              # The package must embed the environment SBOM (build-deb.sh).
+              dpkg -L pam-oidc-device | grep -q 'SBOM.spdx.json'
     container:
       image: ${{ matrix.distro.image }}
 
@@ -165,6 +188,25 @@ jobs:
 
       - name: Run unit test suite
         run: make test EXTRA_CFLAGS=-Werror
+
+      # Environment-specific SPDX SBOM from the module built above (ldd +
+      # this distro's package database). Runs BEFORE the package build:
+      # `make rpm` and `make deb` start with `make clean`, which would wipe
+      # build/ — and the generated SBOM — before it could be uploaded. The
+      # packages embed their own copy, generated inside the packaging step
+      # (spec %install / packaging/build-deb.sh); the verify step below
+      # checks that embedding.
+      - name: Generate environment SBOM
+        run: make sbom
+
+      # Artifact name uses the matrix slug — display labels contain ':'
+      # (invalid in artifact names; see security-scan.yml).
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-${{ matrix.distro.slug }}
+          path: build/*.spdx.json
+          retention-days: 30
 
       - name: Build native binary package
         run: make ${{ matrix.distro.pkg }}

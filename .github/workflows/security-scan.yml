@@ -1,0 +1,145 @@
+name: Security Vulnerability Scan
+
+# Monthly CVE exposure scan of the distro base images the package builds run
+# in — the same images as .github/workflows/distro-build.yml. The module
+# bundles no libraries (pure C against system libpam/libcurl/json-c/OpenSSL),
+# so those distro stacks ARE the runtime dependency surface, and the base
+# images are the right thing to scan.
+#
+# Gate policy (implemented by scripts/summarize-trivy-report.py):
+#   * findings are limited to vulnerabilities with a fix available
+#     (--ignore-unfixed) — unfixed distro CVEs belong to the operator's
+#     host-update channel, not to this repository's gate;
+#   * the job FAILS on any CRITICAL finding;
+#   * HIGH findings are reported in the job summary but never fail the job
+#     (maintained base images carry occasional HIGHs; a permanently red job
+#     trains maintainers to ignore it).
+#
+# Runs monthly (15th, 07:00 UTC — offset from the vendor audit on the 1st)
+# and on demand. The full six-image scan does NOT run per push/PR (pulling
+# six images per PR would be wasteful); instead, the summarizer script is
+# self-tested on PRs that touch it (script-selftest below, checked-in
+# fixtures in scripts/fixtures/) so schema drift or regressions surface at
+# PR time instead of at the monthly run.
+#
+# Trivy runs from its official container image, pinned by immutable digest
+# (bump deliberately: update the digest AND the version comment together).
+# Only first-party actions are used (actions/checkout,
+# actions/upload-artifact), both SHA-pinned; no secrets are involved.
+
+on:
+  schedule:
+    - cron: "0 7 15 * *" # 07:00 UTC on the 15th of each month
+  workflow_dispatch: {}
+  pull_request:
+    branches: [main]
+    paths:
+      - "scripts/summarize-trivy-report.py"
+      - "scripts/fixtures/trivy-*.json"
+      - ".github/workflows/security-scan.yml"
+
+# Least privilege: this workflow only needs to read the repository contents.
+permissions:
+  contents: read
+
+# Cancel superseded runs of this workflow on the same ref.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Cheap PR-time validation of the gate logic: run the summarizer against
+  # the checked-in fixtures and assert the exit codes. No image pulls.
+  script-selftest:
+    name: Summarizer self-test (fixtures)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Assert fixture exit codes
+        run: |
+          expect_rc() { # expected_rc fixture
+            rc="$1"; fixture="$2"
+            actual=0
+            python3 scripts/summarize-trivy-report.py "$fixture" >/dev/null 2>&1 || actual=$?
+            if [ "$actual" -ne "$rc" ]; then
+              echo "FAIL: $fixture expected rc=$rc, got rc=$actual"
+              exit 1
+            fi
+            echo "ok: $fixture -> rc=$rc"
+          }
+          expect_rc 0 scripts/fixtures/trivy-report-clean.json
+          expect_rc 0 scripts/fixtures/trivy-report-high.json
+          expect_rc 1 scripts/fixtures/trivy-report-critical.json
+          expect_rc 2 scripts/fixtures/trivy-report-empty-results.json
+          expect_rc 2 scripts/fixtures/trivy-report-malformed.json
+          echo "summarizer self-test: all fixture exit codes as expected"
+
+  trivy-image-scan:
+    name: Trivy image scan (${{ matrix.distro.label }})
+    # The six-image scan is the monthly audit / on-demand run only; a PR that
+    # touches the tooling gets the cheap fixture self-test above instead
+    # (pulling six distro images per PR would be wasteful).
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        distro:
+          # Keep in sync with the images in distro-build.yml. `slug` is the
+          # filesystem-safe identifier used for artifact names — labels like
+          # "EL9: Rocky Linux 9" are invalid artifact names (upload-artifact
+          # forbids ':' among other characters).
+          - label: "EL8: Rocky Linux 8"
+            slug: "el8"
+            image: "rockylinux/rockylinux:8"
+          - label: "EL9: Rocky Linux 9"
+            slug: "el9"
+            image: "rockylinux/rockylinux:9"
+          - label: "EL10: Rocky Linux 10"
+            slug: "el10"
+            image: "rockylinux/rockylinux:10"
+          - label: "SUSE: openSUSE Leap 16.0"
+            slug: "suse-leap-16"
+            image: "opensuse/leap:16.0"
+          - label: "Debian 13"
+            slug: "debian-13"
+            image: "debian:13"
+          - label: "Ubuntu 26.04 LTS"
+            slug: "ubuntu-26-04"
+            image: "ubuntu:26.04"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The image name flows through env, not inline ${{ }} interpolation,
+      # so no matrix value is ever re-interpreted by the shell. The Trivy
+      # image is digest-pinned (v0.77.0) — bump the digest and this comment
+      # together.
+      - name: Scan image with Trivy (vulnerabilities, fixes-available only)
+        env:
+          IMAGE: ${{ matrix.distro.image }}
+        run: |
+          docker run --rm \
+            aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
+            image \
+            --severity HIGH,CRITICAL \
+            --ignore-unfixed \
+            --format json \
+            "$IMAGE" > trivy-report.json
+
+      - name: Summarize findings and gate on CRITICAL
+        run: python3 scripts/summarize-trivy-report.py trivy-report.json
+
+      # Keep the full report available when the gate trips (or the job
+      # fails for any reason): the summarizer caps its table output. The
+      # artifact name uses the matrix slug — labels contain ':' (and image
+      # references '/'), both forbidden in artifact names.
+      - name: Upload Trivy report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-report-${{ matrix.distro.slug }}
+          path: trivy-report.json
+          retention-days: 30

@@ -1,0 +1,145 @@
+{
+  "spdxVersion": "SPDX-2.3",
+  "dataLicense": "CC0-1.0",
+  "SPDXID": "SPDXRef-DOCUMENT",
+  "name": "pam_oidc_device-0.3.8",
+  "documentNamespace": "https://spdx.org/spdxdocs/pam_oidc_device-0.3.8-sbom",
+  "creationInfo": {
+    "created": "2026-12-09T14:41:21Z",
+    "creators": [
+      "Organization: NCSA CyberInfrastructure",
+      "Tool: scripts/generate-sbom.py (0.3.8)",
+      "Person: NCSA CyberInfrastructure <help@ncsa.illinois.edu>"
+    ],
+    "comment": "pam_oidc_device SBOM. Static mode: evergreen inventory; runtime library versions are supplied by the host distribution. Environment mode: generated from ldd of the built module on the generating host."
+  },
+  "packages": [
+    {
+      "name": "pam_oidc_device",
+      "SPDXID": "SPDXRef-Package-pam-oidc-device",
+      "versionInfo": "0.3.8",
+      "supplier": "Organization: NCSA CyberInfrastructure",
+      "downloadLocation": "https://github.com/ncsa/pam_oidc_device",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT",
+      "copyrightText": "Copyright (c) 2026 The Board of Trustees of the University of Illinois.",
+      "summary": "PAM authentication module for OAuth 2.0 Device Authorization Grant",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceType": "purl",
+          "referenceLocator": "pkg:github/ncsa/pam_oidc_device@0.3.8"
+        }
+      ]
+    },
+    {
+      "name": "qrcodegen (Project Nayuki QR Code generator library, C)",
+      "SPDXID": "SPDXRef-Package-qrcodegen",
+      "versionInfo": "vendored: qrcodegen.c@8329a7108fc2, qrcodegen.h@9a217d443937 (pin set refreshed 2026-12-08)",
+      "originator": "Person: Project Nayuki",
+      "supplier": "Organization: NCSA CyberInfrastructure (vendored copy)",
+      "downloadLocation": "https://github.com/nayuki/QR-Code-generator",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT",
+      "copyrightText": "Copyright (c) Project Nayuki. (MIT License)",
+      "summary": "ISO/IEC 18004 QR encoding, vendored in third_party/qrcodegen",
+      "comment": "Vendored under a provenance pin (third_party/qrcodegen/vendor-provenance.txt) with a monthly upstream-drift audit (.github/workflows/vendor-audit.yml); re-vendoring is a documented deliberate procedure (third_party/qrcodegen/AUTHORS).",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceType": "purl",
+          "referenceLocator": "pkg:github/nayuki/QR-Code-generator"
+        }
+      ]
+    },
+    {
+      "name": "Linux-PAM",
+      "SPDXID": "SPDXRef-Package-Linux-PAM",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "NOASSERTION",
+      "copyrightText": "NOASSERTION",
+      "comment": "Runtime (dynamic-link) dependency. The version is supplied by the host distribution \u2014 see the per-distro `Requires:` in packaging/pam_oidc_device.spec and the supported-distro EOL table in docs/packaging.md. Licensing: THIRD_PARTY_NOTICES.md."
+    },
+    {
+      "name": "libcurl",
+      "SPDXID": "SPDXRef-Package-libcurl",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "NOASSERTION",
+      "copyrightText": "NOASSERTION",
+      "comment": "Runtime (dynamic-link) dependency. The version is supplied by the host distribution \u2014 see the per-distro `Requires:` in packaging/pam_oidc_device.spec and the supported-distro EOL table in docs/packaging.md. Licensing: THIRD_PARTY_NOTICES.md."
+    },
+    {
+      "name": "json-c",
+      "SPDXID": "SPDXRef-Package-json-c",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "NOASSERTION",
+      "copyrightText": "NOASSERTION",
+      "comment": "Runtime (dynamic-link) dependency. The version is supplied by the host distribution \u2014 see the per-distro `Requires:` in packaging/pam_oidc_device.spec and the supported-distro EOL table in docs/packaging.md. Licensing: THIRD_PARTY_NOTICES.md."
+    },
+    {
+      "name": "OpenSSL",
+      "SPDXID": "SPDXRef-Package-OpenSSL",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "NOASSERTION",
+      "copyrightText": "NOASSERTION",
+      "comment": "Runtime (dynamic-link) dependency. The version is supplied by the host distribution \u2014 see the per-distro `Requires:` in packaging/pam_oidc_device.spec and the supported-distro EOL table in docs/packaging.md. Licensing: THIRD_PARTY_NOTICES.md."
+    },
+    {
+      "name": "cmocka",
+      "SPDXID": "SPDXRef-Package-cmocka",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "NOASSERTION",
+      "copyrightText": "NOASSERTION",
+      "comment": "Build/test dependency only (CMocka unit suite); not part of the shipped module."
+    }
+  ],
+  "relationships": [
+    {
+      "spdxElementId": "SPDXRef-DOCUMENT",
+      "relationshipType": "DESCRIBES",
+      "relatedSpdxElement": "SPDXRef-Package-pam-oidc-device"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-pam-oidc-device",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-Package-Linux-PAM"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-pam-oidc-device",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-Package-libcurl"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-pam-oidc-device",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-Package-json-c"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-pam-oidc-device",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-Package-OpenSSL"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-pam-oidc-device",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-Package-cmocka"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-pam-oidc-device",
+      "relationshipType": "CONTAINS",
+      "relatedSpdxElement": "SPDXRef-Package-qrcodegen"
+    }
+  ]
+}

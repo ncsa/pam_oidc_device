@@ -34,6 +34,16 @@
 #       that handle (json-c retains private heap copies of each parsed
 #       string that json_object_put() releases with a plain free()).
 #       Documented non-sensitive trees may be listed in JSON_PII_ALLOWLIST.
+#   S4  Every capture of a json_object_to_json_string_ext() result must be
+#       paired with a same-file secure_memzero()/explicit_bzero() scrub of
+#       that captured variable: the serialization is a json-c-owned heap
+#       cache buffer (NOT a tree string leaf, so S3's tree scrub does not
+#       cover it) that json_object_put() later releases with a plain
+#       free(), leaving the (potentially PII-bearing) serialized bytes in
+#       the process heap. Call sites should additionally gate the
+#       serialization on pam_oauth_will_log() so the copy is built only
+#       when the line will actually be emitted; that part is not
+#       mechanically checkable.
 #
 # Known limitations (this is a lexical inspection, not a data-flow
 # analysis):
@@ -44,6 +54,11 @@
 #   * S3 matches `json_object_put(handle)`, `json_object_put(*handle)` and
 #     `json_object_put(&handle)`; releases through other expressions (array
 #     indexing, temporaries) remain out of scope.
+#   * S4 matches a single-line `identifier = json_object_to_json_string_ext(`
+#     capture. Assignments that span lines between the `=` and the call, and
+#     indirect/struct-field captures (`ctx->repr = ...`), remain out of
+#     scope — the security audit pass (`.agents/context.md` §10.1) must
+#     check those forms manually.
 #
 set -uo pipefail
 
@@ -98,7 +113,7 @@ done
 # If a file memsets a sensitive anchor, it must also secure-scrub that same
 # anchor somewhere in the same file. `.{0,1}` after the open paren permits
 # the address-of form (memset(&dev, ...)).
-S2_ANCHORS='postfields token_postfields access_token client_secret code_verifier code_challenge device_code payload_b64 payload_json_str auth_hdr resp->body dev cfg prompt_buf jwt_sub'
+S2_ANCHORS='postfields token_postfields access_token client_secret code_verifier code_challenge device_code payload_b64 payload_json_str auth_hdr resp->body dev cfg prompt_buf qr_buf qrdata temp jwt_sub'
 
 note "S2: plain memset() only tolerated alongside a secure scrub"
 for f in src/*.c; do
@@ -126,6 +141,23 @@ for f in src/*.c; do
     esac
     if ! grep -qE "secure_zero_json_tree\(\*?${h}" "$f"; then
       err "$f: json_object_put(${h}) without a same-file secure_zero_json_tree(${h}) scrub"
+    fi
+  done
+done
+
+# --- S4: json-c serializations scrubbed after use --------------------------------
+# json_object_to_json_string_ext() materializes a json-c-owned heap copy of the
+# serialized content — a per-object cache buffer that json_object_put() releases
+# with a plain free(), outside secure_zero_json_tree()'s leaf scrub. Every
+# captured result must therefore be secure-scrubbed after its last use.
+note "S4: json_object_to_json_string_ext() results scrubbed after use"
+for f in src/*.c; do
+  ser_vars=$(grep -oE '[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=[[:space:]]*json_object_to_json_string_ext\(' "$f" |
+    sed -E 's/[[:space:]]*=.*//' | sort -u)
+  [ -z "$ser_vars" ] && continue
+  for v in $ser_vars; do
+    if ! grep -qE "${SCRUB_RE}(\(void \*\))?${v}," "$f"; then
+      err "$f: json_object_to_json_string_ext() result '${v}' has no same-file secure_memzero()/explicit_bzero() scrub"
     fi
   done
 done

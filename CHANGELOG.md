@@ -5,6 +5,299 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Load-time `use_pkce = true` advisory demoted from INFO to DEBUG
+  (`src/config.c`):** the "confirm your provider accepts device-flow PKCE"
+  reminder was emitted at the default `loglevel = info` on every config load —
+  and a PAM stack loads the config once per login, so it repeated on every
+  authentication even when PKCE was working fine. The reminder is configuration
+  guidance rather than an operational event, so it now surfaces only at
+  `loglevel = debug` or `verbose` (syslog priority `LOG_DEBUG`, matching the
+  module's other debug-gated lines). Actual PKCE failures, `auto`-mode
+  discovery-decision logging, and the sibling `discovery_endpoint`-without-`auto`
+  notice are unchanged.
+
+## [0.3.8] - 2026-12-09
+
+### Added
+
+- **Automated supply-chain monitoring:** Dependabot keeps the SHA-pinned
+  GitHub Actions current (`.github/dependabot.yml`; the pure-C project has no
+  package manifest, so the actions ecosystem is the only Dependabot surface —
+  runtime dependencies come from each distro's security channel, and the
+  vendored QR encoder stays under the deliberate re-vendoring procedure). A
+  monthly Trivy scan of all six distro build images
+  (`.github/workflows/security-scan.yml`,
+  `scripts/summarize-trivy-report.py`) gates on CRITICAL vulnerabilities with
+  available fixes and reports HIGH findings; unfixed distro CVEs remain the
+  operator's host-update channel, by design.
+- **Operator and lifecycle documentation:** supported-distribution EOL table
+  (`docs/packaging.md`, verified against vendor lifecycle pages), an incident
+  response checklist for module/repository/release-channel compromise
+  (`SECURITY.md`), log-review recipes and example alert rules (`docs/getting-started.md`
+  §8, grep phrases verified against the module's actual syslog output), a
+  harvest-now-decrypt-later (quantum) assessment plus a reassessment record
+  (`docs/threat-model.md` §10 and new section), deployment availability guidance
+  (never deploy the module — or any single PAM module — as the sole
+  authentication provider; keep an independent break-glass path;
+  `docs/getting-started.md` §5 and `README.md`), an explicit no-rebuild
+  statement for runtime-library security updates (`docs/packaging.md`,
+  `README.md`), and an enable recommendation for the optional local JWT claim
+  inspection (`docs/jwt-validation.md`, `README.md`). The OWASP-style risk discussion
+  (`CODE_RISK_DISCUSSION.md`) was comprehensively re-reviewed and updated: questions
+  re-sourced from the U of I page (doc 106153, updated 2026-10-02), answers verified
+  against the repository, and reformatted question/answer for readability.
+- **Software Bill of Materials (SPDX 2.3):** a checked-in,
+  machine-readable SBOM at `SBOM.spdx.json` listing the module, the vendored
+  qrcodegen component (with provenance pins), the four runtime dependencies
+  (Linux-PAM, libcurl, json-c, OpenSSL), and the build-only CMocka
+  dependency. New `scripts/generate-sbom.py` (stdlib-only) generates it in
+  two modes, automated as make targets: `make sbom-static` regenerates the
+  checked-in evergreen inventory (no host-version claims — runtime library
+  versions are supplied by the host distribution; the dependency list is
+  validated against the packaging spec's `Requires:` and the generator fails
+  on drift), and `make sbom` generates an environment-specific SBOM from the
+  built module (`ldd` + distro package versions) into git-ignored `build/`.
+  The release procedure (`docs/developer/sdlc.md` §5 and the release-bump
+  skill) now regenerates the SBOM on every version bump, and
+  `docs/packaging.md` documents both forms. Both SBOM forms verified
+  machine-consumable with the digest-pinned Trivy (`trivy sbom`).
+- **SBOM embedded in the RPM/DEB payloads:** both package builds now
+  generate the environment-specific SPDX SBOM from the built module and
+  ship it as `SBOM.spdx.json` under the package doc directory, so every
+  built package is self-describing about the runtime library versions it
+  resolved on the building distribution. The `distro-build` CI matrix runs
+  `make sbom` per distro (before packaging — the package targets clean
+  first) and uploads each SBOM as a workflow artifact; the package-verify
+  steps check the embedded copy. The SBOM generator also gained Python 3.6
+  compatibility (EL8's `python3`), which the RPM `BuildRequires:` now
+  declares.
+- **README End-of-Life & Support section:** a new section stating the
+  project's end-of-life posture per the University of Illinois Technology
+  Services guidance for open-source tools (doc 109544): best-effort
+  maintenance by NCSA CyberInfrastructure, no fixed End-of-Life or
+  End-of-Support date committed yet (a decided date will be announced in the
+  README and CHANGELOG ahead of the final release), the OpenSSL 3.5 LTS
+  upstream horizon (2030-04-08) as the tracked dependency watch item, and
+  the migration path at end-of-life. `docs/packaging.md` now carries the
+  upstream dependency horizons (OpenSSL, cURL, Linux-PAM, json-c) as the
+  single source of truth for those dates.
+
+### Fixed
+
+- **Crash (SIGSEGV in the calling process) on a JSON null-valued claim in the
+  verbose UserInfo dump and the debug JWT claim dump (`src/identity.c`,
+  `src/jwt.c`):** the new scrub-after-log hardening passed json-c's
+  serialization of a claim value to `secure_memzero()` unconditionally — but
+  json-c represents a JSON `null` claim as a NULL object and serializes it to
+  a static `"null"` literal in read-only memory. A null-valued claim (e.g. an
+  unpopulated `"email"`, common IdP output) therefore crashed the calling
+  process (sshd/sudo/login) at `loglevel = verbose` (UserInfo claim dump) or
+  at `loglevel = debug` with JWT claim inspection enabled (the iss/aud/exp/nbf
+  dump; e.g. `"aud": null`). The scrub is now guarded on the claim object
+  itself, so the `"null"` representation is still logged like any other value
+  but never wiped. Pinned by two regression tests (a null UserInfo claim at
+  verbose, a null `aud` at debug) that crashed the suite before the guard; a
+  null `aud` continues to fail the audience check closed.
+- **`make sbom` aborted with a `KeyError` when a linked library resolved to no
+  distro package version (`scripts/generate-sbom.py`):** the
+  environment-SBOM generator removed a `versionInfo` key its package entry
+  never contained, so any linked library that could not be attributed to a
+  distro package version (e.g. a hand-installed library outside the package
+  database) aborted SBOM generation — and with it `make rpm`/`make deb`, which
+  embed the SBOM — with a traceback. Such packages now simply omit
+  `versionInfo` (optional per SPDX 2.3), matching the static SBOM's
+  no-host-version convention.
+- **Provider PII no longer left unwiped by the group-claim split, the claim
+  mapping, or the prompt validation (`src/identity.c`, `src/message.c`,
+  `src/http.c`):** four review-found scrub gaps closed. The delimited-string
+  group-claim heap copy in `verify_group_membership()` — a copy of a json-c
+  tree leaf that the tree scrub cannot see — is now securely zeroed before
+  `free()` on both paths. The extracted identity-claim stack buffer in
+  `verify_claim()` is zeroed before return. The prompt-validation scratch
+  buffers in `strip_osc8_hyperlinks()` and `is_safe_rendered_prompt()` —
+  copies of the rendered prompt, which embeds the user code and the
+  verification URIs, the same content the presentation layer already scrubs —
+  are zeroed on every exit path. The cURL header-list scrub now also zeroes
+  the terminating NUL, matching the module-wide `strlen + 1` convention.
+- **A sign-in declined on Microsoft Entra ID now shows the correct "not
+  approved" notice (`src/pam_module.c`):** Entra reports a user-declined
+  device flow with the non-RFC error spelling `authorization_declined`
+  (RFC 8628 defines `access_denied`); the poll loop previously classified it
+  as a generic service-unavailable error, so a user who explicitly declined
+  the sign-in saw the provider-unavailable wording instead of the declined
+  wording. `authorization_declined` is now mapped to the same denied phase,
+  notice, and audit log treatment as `access_denied` (pinned by the
+  provider-error phase-mapping test). Authentication failed closed either
+  way; only the user-visible notice and the audit classification were wrong.
+- **Documentation corrections (`include/pam_oidc_device.h`, `README.md`,
+  `docs/developer/review.md`):** the prompt docblock no longer describes the
+  removed `clickable_url = auto` resolution (a leftover from the auto-mode
+  removal); the `{expiry}` example now shows the compact units the renderer
+  actually produces ("45s", "15m", "1h 5m" — not "15 minutes"); the developer
+  review guide's test count is corrected to 92; and the README quickstart
+  says "four required provider settings (`client_id` plus the
+  device-authorization, token, and userinfo endpoints)" instead of the
+  incorrect "four required provider endpoints".
+- **Dependency-graph license gate matched display names against key-form
+  allowlist entries (`scripts/audit-dependency-graph.py`):** the audit compared
+  GitHub's license display names ("MIT License", "BSD 3-Clause") against the
+  allowlist's key forms ("MIT", "BSD-3-CLAUSE"), so once GitHub indexes a
+  recognized manifest the gate would have failed every permissively-licensed
+  package. The audit now runs on the license key (with the display name as a
+  fallback when the key is absent, so nothing silently passes), and an
+  unparseable licenses payload fails closed with a clean message instead of a
+  traceback. The gate is currently a documented no-op (the repository has no
+  indexed manifests); the fix is verified with synthetic GraphQL/REST payloads
+  covering allow, reject, and malformed cases.
+- **Vendor-drift audit failures are now self-explanatory
+  (`scripts/check_qrcodegen_upstream.sh`):** a red "Vendor Drift Audit" job is
+  now immediately readable. The upstream-advanced outcome (exit 2 — an expected
+  maintenance signal: the vendored copy still matches its pin exactly, upstream
+  has simply published new commits) now leads with a banner saying exactly that
+  plus a maintainer decision checklist, and — when running under GitHub
+  Actions — additionally emits a UI annotation (title shown directly on the
+  failed job) and a job-summary section; the local-drift/tampering outcome
+  (exit 1) carries an annotation explicitly distinguishing it from the
+  upstream-advanced case. A missing `git` prerequisite (step 3 applies the
+  local-deviations patch with `git apply`) is now detected up front with a
+  clean exit-3 error instead of being misdiagnosed as "patch no longer
+  applies".
+- **`make deb` no longer depends on the caller's umask
+  (`packaging/build-deb.sh`):** under a permissive umask (e.g. 0000, as
+  observed via `docker exec` on some container hosts) the staged `DEBIAN/`
+  control directory was created mode 0777 and `dpkg-deb` rejected the package
+  ("control directory has bad permissions 777"). The script now sets umask 022
+  explicitly; every installed file mode was already set explicitly with
+  `install -m`. CI runners use 0022, so released packages were unaffected —
+  this hardens local and container builds. The vendor-audit workflow's
+  dependency comment now correctly lists git among the required tools
+  alongside shell/curl/python3.
+- **Serialized claim values no longer linger in process memory (`src/identity.c`,
+  `src/jwt.c`, `src/http.c`):** the troubleshooting claim dumps (VERBOSE UserInfo
+  claim listing, VERBOSE group-claim content, DEBUG JWT iss/aud/exp/nbf listing,
+  and the audience-mismatch length) serialize provider claim values through
+  json-c's `json_object_to_json_string_ext()` — a json-c-owned heap buffer that
+  the tree scrub does not cover and that `json_object_put()` later releases with
+  a plain `free()`, so serialized PII (email addresses, group names) could
+  persist in the process heap after login even when no log line was emitted.
+  The serializations are now built only when the log line will actually be
+  emitted (new `pam_oauth_will_log()` predicate, shared with `pam_oauth_log()`
+  so the gate cannot drift), and the buffer is securely zeroed immediately
+  after its last use. A new S4 rule in the memory-scrub inspection gate
+  (`make check-scrub`, CI `memory-scrub` job) mechanically requires every
+  captured serialization to have a same-file secure scrub, so the pattern
+  cannot silently recur.
+- **QR-rendered verification URIs no longer linger in process memory
+  (`src/qr.c`, `src/message.c`):** the QR path left three credential-bearing
+  buffers unscrubbed while the text-prompt path scrubbed its equivalent: the
+  packed module grid (`qrdata`) and the encoder codeword scratch (`temp`) in
+  the QR renderer, and the rendered-art buffer (`qr_buf`) in the sign-in
+  prompt — the art is machine-decodable back to the complete verification
+  URI, user code embedded (the CI QR round-trip job decodes it). All three
+  are now securely zeroed on every exit path (`qr_buf` hoisted to function
+  scope and scrubbed at the prompt flow's single-exit cleanup alongside
+  `prompt_buf`); the per-row render scratch stays unscrubbed by design (a
+  single row is not independently decodable). The scrub-gate S2 anchor list
+  now covers `qr_buf`/`qrdata`/`temp`.
+
+### Removed
+
+- **`clickable_url = auto` removed — it could never activate (`src/config.c`,
+  `src/message.c`):** the 0.3.7 tri-state `auto` mode resolved the OSC 8
+  decoration from terminal-identifying variables (`TERM_PROGRAM`,
+  `VTE_VERSION`) in the PAM session environment, but no real login path
+  exposes them there: OpenSSH delivers client-sent variables to the session
+  *after* authentication succeeds (into the shell environment, never the PAM
+  environment via `pam_putenv()`), and the PAM environment does not inherit
+  the process environment — so over SSH, and equally for `sudo`, `su`, and
+  local console logins, `auto` always resolved to "off". The documented
+  `sshd AcceptEnv` + client `SendEnv` recipe could not fix this and has been
+  removed from the guides. `clickable_url` is now a plain boolean
+  (`false` default, `true` renders the links); a configuration still set to
+  `auto` fails config load with a clear error (fail-closed). Enable `true`
+  only where every client terminal is known to implement OSC 8 (macOS
+  Terminal.app and xterm do not); the URL is always also shown in full as
+  plain, selectable text, and the rendered-prompt safety check is unchanged.
+
+### Changed
+
+- **Vendored QR encoder re-vendored to current upstream (`third_party/qrcodegen/`):**
+  `qrcodegen.h` advanced past the pin at upstream commit `9a217d443937` (2026-11-03,
+  "Fixed a word in documentation comments across all language ports" — a
+  comment-only one-word fix, `two-dimension` changed to `two-dimensional`; `qrcodegen.c`
+  unchanged at `8329a7108fc2`). The pin, `pinned_at` date, and SHA-256 digest in
+  `vendor-provenance.txt` are refreshed, and `AUTHORS` / `THIRD_PARTY_NOTICES.md`
+  updated to match. The documented local deviations (include guard, unconditional
+  `testable static`, include ordering) are unchanged and `local-deviations.patch`
+  still applies cleanly to the new pin. No behavioral change: the diff touches no
+  code, and the CMocka suite (including the QR golden-render and scan-roundtrip
+  tests) plus the vendor-drift audit gate are re-verified.
+- **VERBOSE logging now carries a personal-data warning everywhere it is
+  recommended (`docs/getting-started.md`, `config/pam_oidc_device.conf`,
+  `README.md`, `docs/jwt-validation.md`, `docs/access-control.md`,
+  `docs/testing.md`):** `loglevel = verbose` writes every provider claim
+  name and value — names, email addresses, group memberships — to the
+  system log, but only the threat model said so; the logging table, the
+  shipped config comment, and every doc that recommends enabling `verbose`
+  for troubleshooting now state it explicitly: enable it only temporarily,
+  return to `info` when done, and do not forward its output to centralized
+  log collection while it is enabled. `debug` does not log UserInfo claim
+  values (only `iss`/`aud`/`exp`/`nbf` identifiers when JWT checks are on),
+  and the docs now say to prefer it when it suffices. Behavior is
+  unchanged.
+- **Delimiter-mismatch caveat documented for string-typed group claims
+  (`docs/access-control.md`, `config/pam_oidc_device.conf`,
+  `include/pam_oidc_device.h`):** the access-control guide now states explicitly
+  what a mismatched `group_claim_delimiter` does: the claim reads as one
+  non-matching group entry, which an allow-only policy denies (fail-closed) but
+  a deny-only policy **allows** — silently disabling the deny policy. The
+  mismatch is undetectable by the module (a string containing none of the
+  configured delimiter is indistinguishable from a legitimate single-group
+  claim), so the documentation directs operators relying on `deny_groups` with
+  a string-typed claim to verify the delimiter against a real provider payload
+  (`loglevel = verbose` records the claim content) and to prefer `allow_groups`
+  where practical. Behavior is unchanged.
+- **Vulnerability reporting now follows the University of Illinois Cybersecurity
+  Vulnerability Disclosure program (`SECURITY.md`):** security reports now go to
+  `securitysupport@illinois.edu` (previously `help@ncsa.illinois.edu`) under the
+  university's disclosure program
+  ([go.illinois.edu/vulnerability](https://go.illinois.edu/vulnerability)). `SECURITY.md`
+  now documents the program's expected report contents (impact, reproducible
+  steps or proof of concept, supporting logs, optional recommended solution), its
+  four-week review window, its safe-harbor terms and rules of engagement, and
+  `security@illinois.edu` for program questions; the university does not offer
+  compensation for disclosures. The packaging maintainer contact
+  (`MODULE_MAINTAINER`) is unchanged — it remains the general project contact,
+  not the disclosure channel.
+- **Below-minimum provider poll intervals are now logged (`src/pam_module.c`):**
+  a provider advertising a token-poll `interval` below the RFC 8628 5-second
+  minimum is clamped up to 5 s as before, and the clamp is now recorded at DEBUG
+  — mirroring the existing log for intervals above the supported maximum, which
+  remains at INFO because that clamp polls *faster* than the provider asked (a
+  documented deviation), while the upward clamp polls more slowly (the
+  spec-compliant direction).
+- **README restructured around the reader journey:** the MFA scope caveat
+  ("Device Flow Is Not MFA By Itself") now directly follows Use Cases — whose
+  MFA-related bullet it qualifies — instead of interrupting the How-It-Works →
+  Key-Features transition; the RFC 8628 protocol background folded into "How It
+  Works" as a lead subsection, with the diagram and terminal sample under "The
+  Authentication Sequence"; the four diagram-annotation bullets migrated into
+  Key Features (a new fail-closed validation bullet, the Enter-flush rationale
+  added to Sign-In Confirmation, a new opt-in clickable sign-in links bullet;
+  the monotonic-clock point was already covered by the RFC 8628 Flow bullet);
+  and Logging & Auditing moved up to join the deployment block after Beyond
+  SSH, leaving the tail a pure governance sequence (Security → Third-Party →
+  Accessibility → End-of-Life → License). A compact table of contents (one
+  line per top-level section, following the guides' house pattern) was added
+  after the intro — the README ships inside the RPM/DEB packages, where it is
+  read as raw markdown without a rendered outline to navigate. Content is
+  otherwise unchanged, and every section heading text — and therefore every
+  inbound anchor from other documents — is preserved.
+
 ## [0.3.7] - 2026-12-01
 
 ### Added

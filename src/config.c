@@ -273,29 +273,6 @@ static int parse_pkce_mode(const char *val, int *out) {
 }
 
 /**
- * @brief Parses the three-state `clickable_url` configuration value.
- *
- * Accepts the boolean forms of `parse_bool` plus the case-insensitive "auto" mode, which
- * resolves the OSC 8 hyperlink decoration from the PAM session environment at prompt time
- * (TERM_PROGRAM / VTE_VERSION allow-list; the safe direction — unknown terminals get the
- * plain URL rendering).
- *
- * @param[in]  val Raw string setting value ("true"/"1"/"yes", "false"/"0"/"no", "auto").
- * @param[out] out Integer receiving 1 (always on), 0 (off), or 2 (auto).
- * @return 0 on successful conversion, -1 if string is invalid or NULL.
- */
-static int parse_osc8_mode(const char *val, int *out) {
-    if (!val || !out) {
-        return -1;
-    }
-    if (strcasecmp(val, "auto") == 0) {
-        *out = 2;
-        return 0;
-    }
-    return parse_bool(val, out);
-}
-
-/**
  * @brief Parses loglevel configuration values ("none", "error", "info", "debug", "verbose" or "0".."4").
  *
  * @param[in]  val Raw string setting value.
@@ -487,7 +464,6 @@ typedef enum {
     CFG_VAL_INT_RANGE,             /**< parse_int_range() within [min_val, max_val]. */
     CFG_VAL_LOGLEVEL,              /**< parse_loglevel() into the loglevel_t member. */
     CFG_VAL_PKCE_MODE,             /**< parse_pkce_mode() into the int member. */
-    CFG_VAL_OSC8_MODE,             /**< parse_osc8_mode() into the int member (0 = off, 1 = on, 2 = auto). */
     CFG_VAL_QR_STYLE,              /**< parse_qr_style() into the qr_style_t member. */
     CFG_VAL_QR_BLOCK_CHAR,         /**< parse_qr_block_char() into the 2-byte member. */
     CFG_VAL_GROUP_CLAIM_DELIMITER, /**< parse_group_claim_delimiter() into the 2-byte member. */
@@ -604,8 +580,8 @@ static const config_key_spec_t CONFIG_KEYS[] = {
      CFG_MEMBER_SIZE(init_message), 0, 0, NULL},
     {"show_expiry", SEC_PROMPT, CFG_VAL_BOOL, CFG_SEEN_BIT(CK_SHOW_EXPIRY), offsetof(config_t, show_expiry), 0, 0, 0,
      NULL},
-    {"clickable_url", SEC_PROMPT, CFG_VAL_OSC8_MODE, CFG_SEEN_BIT(CK_CLICKABLE_URL), offsetof(config_t, clickable_url),
-     0, 0, 0, NULL},
+    {"clickable_url", SEC_PROMPT, CFG_VAL_BOOL, CFG_SEEN_BIT(CK_CLICKABLE_URL), offsetof(config_t, clickable_url), 0, 0,
+     0, NULL},
 
     /* [runtime] — Polling and logging behavior. */
     {"max_poll_seconds", SEC_RUNTIME, CFG_VAL_INT_RANGE, CFG_SEEN_BIT(CK_MAX_POLL_SECONDS),
@@ -651,10 +627,8 @@ static int parse_config_kv(config_t *cfg, config_section_t sec, config_seen_t *s
         }
 
         if ((*seen & spec->seen_bit) != 0) {
-            if (pamh) {
-                pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR, "Duplicate key '%s' in configuration file",
-                              key);
-            }
+            pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR, "Duplicate key '%s' in configuration file",
+                          key);
             return -1;
         }
         *seen |= spec->seen_bit;
@@ -673,18 +647,16 @@ static int parse_config_kv(config_t *cfg, config_section_t sec, config_seen_t *s
                 return 0;
             }
             if (!is_valid_https_url(val)) {
-                if (pamh) {
-                    if (spec->kind == CFG_VAL_PROXY) {
-                        pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR,
-                                      "proxy must be a valid https:// URL (plain-HTTP proxies are not supported)");
-                    } else {
-                        pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR, "%s must be a valid https:// URL",
-                                      spec->key);
-                    }
+                if (spec->kind == CFG_VAL_PROXY) {
+                    pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR,
+                                  "proxy must be a valid https:// URL (plain-HTTP proxies are not supported)");
+                } else {
+                    pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR, "%s must be a valid https:// URL",
+                                  spec->key);
                 }
                 return -1;
             }
-            if (spec->reserved_note != NULL && pamh) {
+            if (spec->reserved_note != NULL) {
                 pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_INFO, LOG_INFO, "%s", spec->reserved_note);
             }
             return copy_checked((char *)dest, spec->size, val);
@@ -696,8 +668,6 @@ static int parse_config_kv(config_t *cfg, config_section_t sec, config_seen_t *s
             return parse_loglevel(val, (loglevel_t *)dest);
         case CFG_VAL_PKCE_MODE:
             return parse_pkce_mode(val, (int *)dest);
-        case CFG_VAL_OSC8_MODE:
-            return parse_osc8_mode(val, (int *)dest);
         case CFG_VAL_QR_STYLE:
             return parse_qr_style(val, (qr_style_t *)dest);
         case CFG_VAL_QR_BLOCK_CHAR:
@@ -713,10 +683,8 @@ static int parse_config_kv(config_t *cfg, config_section_t sec, config_seen_t *s
         return -1;
     }
 
-    if (pamh) {
-        pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR,
-                      "Key '%s' is invalid or not allowed in current section", key);
-    }
+    pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR, "Key '%s' is invalid or not allowed in current section",
+                  key);
     return -1;
 }
 
@@ -761,10 +729,8 @@ int parse_config_file(FILE *fp, config_t *cfg, pam_handle_t *pamh) {
         /* Detect overlong lines exceeding buffer size */
         const char *const newline = strchr(line, '\n');
         if (!newline && !feof(fp)) {
-            if (pamh) {
-                pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR, "Overlong line in config file at line %d",
-                              line_num);
-            }
+            pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR,
+                          "Overlong line in configuration file at line %d", line_num);
             int ch;
             while ((ch = fgetc(fp)) != '\n' && ch != EOF) {
             }
@@ -780,7 +746,7 @@ int parse_config_file(FILE *fp, config_t *cfg, pam_handle_t *pamh) {
         /* Detect section headers [section_name] */
         if (trimmed[0] == '[' && trimmed[strlen(trimmed) - 1] == ']') {
             trimmed[strlen(trimmed) - 1] = '\0';
-            char *sec = trim_whitespace(trimmed + 1);
+            const char *sec = trim_whitespace(trimmed + 1);
             if (strcasecmp(sec, "oauth") == 0) {
                 current_sec = SEC_OAUTH;
             } else if (strcasecmp(sec, "claim") == 0) {
@@ -794,10 +760,8 @@ int parse_config_file(FILE *fp, config_t *cfg, pam_handle_t *pamh) {
             } else if (strcasecmp(sec, "qr") == 0) {
                 current_sec = SEC_QR;
             } else {
-                if (pamh) {
-                    pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR, "Unknown section [%s] at line %d", sec,
-                                  line_num);
-                }
+                pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR, "Unknown section [%s] at line %d", sec,
+                              line_num);
                 parse_failed = 1;
                 break;
             }
@@ -805,33 +769,26 @@ int parse_config_file(FILE *fp, config_t *cfg, pam_handle_t *pamh) {
         }
 
         if (current_sec == SEC_NONE) {
-            if (pamh) {
-                pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR,
-                              "Key '%s' found before any section header at line %d", trimmed, line_num);
-            }
+            pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR,
+                          "Key '%s' found before any section header at line %d", trimmed, line_num);
             parse_failed = 1;
             break;
         }
 
         char *eq = strchr(trimmed, '=');
         if (!eq) {
-            if (pamh) {
-                pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR, "Malformed config entry at line %d",
-                              line_num);
-            }
+            pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR, "Malformed config entry at line %d", line_num);
             parse_failed = 1;
             break;
         }
 
         *eq = '\0';
-        char *key = trim_whitespace(trimmed);
+        const char *key = trim_whitespace(trimmed);
         const char *const val = trim_whitespace(eq + 1);
 
         if (parse_config_kv(cfg, current_sec, &seen, key, val, pamh) != 0) {
-            if (pamh) {
-                pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR, "Failed to parse key '%s' at line %d", key,
-                              line_num);
-            }
+            pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR, "Failed to parse key '%s' at line %d", key,
+                          line_num);
             parse_failed = 1;
             break;
         }
@@ -842,7 +799,7 @@ int parse_config_file(FILE *fp, config_t *cfg, pam_handle_t *pamh) {
     }
 
     if (parse_failed) {
-        secure_memzero(cfg, sizeof(config_t));
+        secure_memzero(cfg, sizeof(*cfg));
         return -1;
     }
 
@@ -850,21 +807,17 @@ int parse_config_file(FILE *fp, config_t *cfg, pam_handle_t *pamh) {
      * value would otherwise match (or behave differently than) the operator intended.
      * Fail the load instead. */
     if (strlen(cfg->claim_regex) == 0) {
-        if (pamh) {
-            pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR,
-                          "claim_regex must be explicitly set in the [claim] section");
-        }
-        secure_memzero(cfg, sizeof(config_t));
+        pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR,
+                      "claim_regex must be explicitly set in the [claim] section");
+        secure_memzero(cfg, sizeof(*cfg));
         return -1;
     }
 
     /* Verify regular expression syntax validity */
     regex_t reg;
     if (regcomp(&reg, cfg->claim_regex, REG_EXTENDED) != 0) {
-        if (pamh) {
-            pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR, "Invalid claim_regex syntax in configuration");
-        }
-        secure_memzero(cfg, sizeof(config_t));
+        pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR, "Invalid claim_regex syntax in configuration");
+        secure_memzero(cfg, sizeof(*cfg));
         return -1;
     }
     regfree(&reg);
@@ -872,21 +825,16 @@ int parse_config_file(FILE *fp, config_t *cfg, pam_handle_t *pamh) {
     /* Validate presence of mandatory provider settings */
     if (strlen(cfg->client_id) == 0 || strlen(cfg->device_authorization_endpoint) == 0 ||
         strlen(cfg->token_endpoint) == 0 || strlen(cfg->userinfo_endpoint) == 0) {
-        if (pamh) {
-            pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR,
-                          "Missing required endpoint/client configuration");
-        }
-        secure_memzero(cfg, sizeof(config_t));
+        pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR, "Missing required endpoint/client configuration");
+        secure_memzero(cfg, sizeof(*cfg));
         return -1;
     }
 
     /* "auto" mode probes the provider at run time, so a discovery endpoint is mandatory. */
     if (cfg->use_pkce == 2 && strlen(cfg->discovery_endpoint) == 0) {
-        if (pamh) {
-            pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR,
-                          "use_pkce = auto requires a discovery_endpoint in the [oauth] section");
-        }
-        secure_memzero(cfg, sizeof(config_t));
+        pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR,
+                      "use_pkce = auto requires a discovery_endpoint in the [oauth] section");
+        secure_memzero(cfg, sizeof(*cfg));
         return -1;
     }
 
@@ -897,11 +845,9 @@ int parse_config_file(FILE *fp, config_t *cfg, pam_handle_t *pamh) {
      * unconfigured check. Reject the combination up front instead of failing every
      * authentication attempt at token-verification time. */
     if (cfg->verify_jwt_claims && (strlen(cfg->issuer) == 0 || strlen(cfg->audience) == 0)) {
-        if (pamh) {
-            pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR,
-                          "verify_jwt_claims = true requires both issuer and audience to be configured");
-        }
-        secure_memzero(cfg, sizeof(config_t));
+        pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR,
+                      "verify_jwt_claims = true requires both issuer and audience to be configured");
+        secure_memzero(cfg, sizeof(*cfg));
         return -1;
     }
 
@@ -909,30 +855,29 @@ int parse_config_file(FILE *fp, config_t *cfg, pam_handle_t *pamh) {
      * error: reject it up front instead of silently denying (or failing to deny)
      * system accounts at authentication time. */
     if (cfg->system_uid_min > cfg->system_uid_max) {
-        if (pamh) {
-            pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR,
-                          "system_uid_min (%d) must not exceed system_uid_max (%d)", cfg->system_uid_min,
-                          cfg->system_uid_max);
-        }
-        secure_memzero(cfg, sizeof(config_t));
+        pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR,
+                      "system_uid_min (%d) must not exceed system_uid_max (%d)", cfg->system_uid_min,
+                      cfg->system_uid_max);
+        secure_memzero(cfg, sizeof(*cfg));
         return -1;
     }
 
-    /* Load-time PKCE advisories (emitted once per load, not per authentication attempt). */
+    /* Load-time PKCE advisories (emitted once per load, not per authentication attempt).
+     * The explicit `use_pkce = true` reminder is configuration guidance, not an operational
+     * event, so it is gated at DEBUG: a PAM stack loads the config once per login, and at the
+     * default loglevel = info the reminder would otherwise repeat on every authentication.
+     * It surfaces only at loglevel = debug/verbose, where operators auditing their
+     * configuration can still see it. */
     if (cfg->use_pkce == 1) {
-        if (pamh) {
-            pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_INFO, LOG_INFO,
-                          "use_pkce = true: device-flow PKCE is provider-specific; confirm your provider "
-                          "accepts code_challenge on the device-authorization endpoint (see "
-                          "examples/README.md). Providers without device-flow PKCE support reject the "
-                          "device-authorization request; set use_pkce = auto with a discovery_endpoint to "
-                          "gate PKCE on live provider metadata instead");
-        }
+        pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_DEBUG, LOG_DEBUG,
+                      "use_pkce = true: device-flow PKCE is provider-specific; confirm your provider "
+                      "accepts code_challenge on the device-authorization endpoint (see "
+                      "examples/README.md). Providers without device-flow PKCE support reject the "
+                      "device-authorization request; set use_pkce = auto with a discovery_endpoint to "
+                      "gate PKCE on live provider metadata instead");
     } else if (strlen(cfg->discovery_endpoint) > 0) {
-        if (pamh) {
-            pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_INFO, LOG_INFO,
-                          "discovery_endpoint is set but has no effect unless use_pkce = auto");
-        }
+        pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_INFO, LOG_INFO,
+                      "discovery_endpoint is set but has no effect unless use_pkce = auto");
     }
 
     return 0;
@@ -960,7 +905,7 @@ int load_config(const char *path, config_t *cfg, pam_handle_t *pamh) {
     }
 
     /* Step 1: Initialize config defaults */
-    memset(cfg, 0, sizeof(config_t));
+    memset(cfg, 0, sizeof(*cfg));
     (void)copy_checked(cfg->scopes, sizeof(cfg->scopes), "openid");
     (void)copy_checked(cfg->claim_field, sizeof(cfg->claim_field), "sub");
     /* No claim_regex default: the identity-mapping regex is required (an implicit
@@ -979,18 +924,12 @@ int load_config(const char *path, config_t *cfg, pam_handle_t *pamh) {
      * any template regardless of this flag. */
     cfg->show_expiry = 1;
     /* [prompt] clickable_url (default off, 0): the OSC 8 hyperlink decoration is
-     * opt-in. 2 (auto) resolves it from the PAM session environment at prompt time
-     * (present_signin_prompt -> terminal_supports_osc8) — links render only when the
-     * presenting terminal is positively identified as OSC 8-capable via TERM_PROGRAM
-     * (iTerm2, WezTerm, kitty, Alacritty, foot, Windows Terminal) or VTE_VERSION
-     * (VTE-based terminals, VTE >= 0.58); the safe direction — unknown terminals,
-     * including macOS Terminal.app and xterm, get the plain URL rendering. 1 forces the
-     * decoration on. Off is the default because the identifying variables only reach the
-     * module when the surrounding SSH setup forwards them (sshd AcceptEnv + client
-     * SendEnv), so out of the box the prompt renders plain on every terminal. The URL
-     * is always also shown as plain, selectable text, and the rendered-prompt safety
-     * check tolerates only well-formed sequences carrying valid https:// URIs. Custom
-     * init_message templates are unaffected. */
+     * opt-in. 1 (true) wraps the verification URL(s) of the built-in default
+     * template in well-formed OSC 8 sequences — enable it only where every client
+     * terminal is known to implement OSC 8 (macOS Terminal.app and xterm do not).
+     * The URL is always also shown as plain, selectable text, and the
+     * rendered-prompt safety check tolerates only well-formed sequences carrying
+     * valid https:// URIs. Custom init_message templates are unaffected. */
     cfg->clickable_url = 0;
     cfg->loglevel = LOGLEVEL_INFO;
     /* System-account guard: deny local accounts whose numeric UID falls within the
@@ -1023,48 +962,39 @@ int load_config(const char *path, config_t *cfg, pam_handle_t *pamh) {
     /* Step 2: Open file safely avoiding symlink traversal */
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
-        if (pamh) {
-            pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR, "Unable to open configuration file %s", path);
-        }
+        pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR, "Unable to open configuration file %s", path);
         return -1;
     }
 
     /* Step 3: Verify file type is a regular file */
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-        if (pamh) {
-            pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR, "Config file %s must be a regular file", path);
-        }
+        pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR, "Configuration file %s must be a regular file",
+                      path);
         close(fd);
         return -1;
     }
 
     /* Step 4: Verify root ownership */
     if (st.st_uid != 0) {
-        if (pamh) {
-            pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR, "Config file %s must be owned by root (uid 0)",
-                          path);
-        }
+        pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR,
+                      "Configuration file %s must be owned by root (uid 0)", path);
         close(fd);
         return -1;
     }
 
     /* Step 5: Enforce strict file permissions */
-    mode_t mode = st.st_mode & (mode_t)0777;
+    const mode_t mode = st.st_mode & (mode_t)0777;
     if (mode != (mode_t)0600 && mode != (mode_t)0640) {
-        if (pamh) {
-            pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR,
-                          "Insecure permissions on %s (must be 0600 or 0640)", path);
-        }
+        pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR,
+                      "Insecure permissions on configuration file %s (must be 0600 or 0640)", path);
         close(fd);
         return -1;
     }
 
     if (mode == (mode_t)0640 && st.st_gid != 0) {
-        if (pamh) {
-            pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR,
-                          "Config group owner must be root (gid 0) when mode is 0640");
-        }
+        pam_oauth_log(pamh, cfg->loglevel, LOGLEVEL_ERROR, LOG_ERR,
+                      "Configuration file group owner must be root (gid 0) when mode is 0640");
         close(fd);
         return -1;
     }
@@ -1076,7 +1006,7 @@ int load_config(const char *path, config_t *cfg, pam_handle_t *pamh) {
     }
 
     /* Step 6: Parse, validate, and enforce required fields from the stream */
-    int parse_result = parse_config_file(f, cfg, pamh);
+    const int parse_result = parse_config_file(f, cfg, pamh);
     fclose(f);
 
     if (parse_result != 0) {
